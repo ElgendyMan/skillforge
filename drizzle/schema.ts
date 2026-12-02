@@ -189,8 +189,31 @@ export const fileAssets = mysqlTable("fileAssets", {
   byteSize: int("byteSize").notNull(),
   sha256: varchar("sha256", { length: 64 }),
   securityStatus: mysqlEnum("securityStatus", ["pending", "available", "quarantined", "rejected"]).default("pending").notNull(),
+  scannerProvider: varchar("scannerProvider", { length: 80 }),
+  scannerVerdict: varchar("scannerVerdict", { length: 80 }),
+  scannerErrorCode: varchar("scannerErrorCode", { length: 120 }),
+  scannerAttempts: int("scannerAttempts").default(0).notNull(),
+  scannedAt: timestamp("scannedAt"),
   expiresAt: timestamp("expiresAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export const codeExecutions = mysqlTable("codeExecutions", {
+  id: int("id").autoincrement().primaryKey(),
+  requestId: varchar("requestId", { length: 64 }).notNull().unique(),
+  attemptId: int("attemptId").notNull(),
+  questionId: int("questionId").notNull(),
+  candidateId: int("candidateId").notNull(),
+  language: varchar("language", { length: 40 }).notNull(),
+  codeSha256: varchar("codeSha256", { length: 64 }).notNull(),
+  status: mysqlEnum("status", ["queued", "running", "succeeded", "failed", "timed_out", "rejected"]).notNull(),
+  stdout: text("stdout"),
+  stderr: text("stderr"),
+  exitCode: int("exitCode"),
+  durationMs: int("durationMs"),
+  errorCode: varchar("errorCode", { length: 120 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 
 export const reviews = mysqlTable("reviews", {

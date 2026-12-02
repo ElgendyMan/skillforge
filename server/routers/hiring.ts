@@ -11,6 +11,7 @@ import {
   codeReviewComments,
   companies,
   companyMembers,
+  codeExecutions,
   fileAssets,
   notifications,
   proctoringEvents,
@@ -25,6 +26,8 @@ import {
   users,
 } from "../../drizzle/schema";
 import { getCompanyForUser, getDb, isCompanyMember } from "../db";
+import { executeIsolated, hashCode } from "../code-execution";
+import { scanBytes } from "../malware-scanner";
 import { storageGetSignedUrl, storagePut } from "../storage";
 import { protectedProcedure, publicProcedure, router, supervisorProcedure } from "../_core/trpc";
 
@@ -255,6 +258,26 @@ export const candidateRouter = router({
       const values = { attemptId: input.attemptId, questionId: input.questionId, textAnswer: input.textAnswer ?? null, selectedOptionIds: input.selectedOptionIds ?? null, codeAnswer: input.codeAnswer ?? null, language: input.language ?? null, fileAssetId: input.fileAssetId ?? null };
       await db.insert(attemptAnswers).values(values).onDuplicateKeyUpdate({ set: { ...values, savedAt: new Date() } });
       return { savedAt: new Date() };
+    }),
+    runCode: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), questionId: z.number().int().positive(), language: z.string().trim().min(1).max(40), code: z.string().max(50000), stdin: z.string().max(10000).nullable().optional() })).mutation(async ({ ctx, input }) => {
+      requireCandidate(ctx.user.role);
+      const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
+      if (!canSaveAttemptState(attempt.state) || isAttemptExpired(attempt.expiresAt)) forbidden("This attempt is no longer open for execution.");
+      const db = await dbOrFail();
+      const questionRows = await db.select({ question: testQuestions, section: testSections }).from(testQuestions).innerJoin(testSections, eq(testQuestions.sectionId, testSections.id)).where(eq(testQuestions.id, input.questionId)).limit(1);
+      const row = questionRows[0];
+      if (!row || row.section.testId !== attempt.testId || row.question.type !== "code") forbidden("This code question is not part of the attempt.");
+      if (row.question.supportedLanguages?.length && !row.question.supportedLanguages.some(value => value.toLowerCase() === input.language.toLowerCase())) forbidden("This language is not enabled for the question.");
+      try {
+        const result = await executeIsolated(input);
+        await db.insert(codeExecutions).values({ requestId: result.requestId, attemptId: input.attemptId, questionId: input.questionId, candidateId: ctx.user.id, language: input.language, codeSha256: hashCode(input.code), status: result.status, stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode, durationMs: result.durationMs });
+        await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "code.execution_requested", entityType: "attempt", entityId: input.attemptId, detail: `requestId=${result.requestId};status=${result.status}` });
+        return result;
+      } catch (error) {
+        const errorCode = error instanceof Error ? error.message : "runner_unavailable";
+        await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "code.execution_rejected", entityType: "attempt", entityId: input.attemptId, detail: errorCode.slice(0, 160) });
+        throw new TRPCError({ code: errorCode === "language_not_allowed" || errorCode === "code_too_large" ? "BAD_REQUEST" : "SERVICE_UNAVAILABLE", message: "Code execution is unavailable until the isolated runner is configured." });
+      }
     }),
     reportTechnicalIssue: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), reason: z.string().trim().min(5).max(2000) })).mutation(async ({ ctx, input }) => {
       requireCandidate(ctx.user.role);
@@ -557,17 +580,32 @@ export const fileRouter = router({
     const result = await db.insert(fileAssets).values({ ownerUserId: ctx.user.id, attemptId: attempt.id, category: input.category, storageKey: stored.key, originalName: input.fileName, mimeType: input.mimeType, byteSize: data.length, sha256, securityStatus: "pending", expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) });
     const assetId = Number(result[0].insertId);
     await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "file.uploaded_pending_security", entityType: "file_asset", entityId: assetId, detail: `category=${input.category};sha256=${sha256}` });
+    try {
+      const scan = await scanBytes(data);
+      const securityStatus = scan.verdict === "clean" ? "available" : "quarantined";
+      await db.update(fileAssets).set({ securityStatus, scannerProvider: scan.provider, scannerVerdict: scan.verdict, scannerAttempts: 1, scannedAt: new Date(), scannerErrorCode: null }).where(eq(fileAssets.id, assetId));
+      await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: `file.scanner_${scan.verdict}`, entityType: "file_asset", entityId: assetId, detail: scan.verdict === "infected" ? scan.signature : "clamav clean" });
+      if (securityStatus === "quarantined") return { assetId, fileName: input.fileName, securityStatus: "quarantined" as const };
+    } catch (error) {
+      const errorCode = error instanceof Error ? error.message.slice(0, 120) : "scanner_unavailable";
+      await db.update(fileAssets).set({ securityStatus: "rejected", scannerAttempts: 1, scannerErrorCode: errorCode, scannedAt: new Date() }).where(eq(fileAssets.id, assetId));
+      await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "file.scanner_failed_closed", entityType: "file_asset", entityId: assetId, detail: errorCode });
+      return { assetId, fileName: input.fileName, securityStatus: "rejected" as const };
+    }
     if (input.category === "camera_recording") {
       await db.update(proctoringSessions).set({ cameraRecordingAssetId: assetId }).where(eq(proctoringSessions.attemptId, attempt.id));
     }
     if (input.category === "screen_recording") {
       await db.update(proctoringSessions).set({ screenRecordingAssetId: assetId }).where(eq(proctoringSessions.attemptId, attempt.id));
     }
-    return { assetId, fileName: input.fileName };
+    return { assetId, fileName: input.fileName, securityStatus: "available" as const };
   }),
   reviewSecurity: protectedProcedure.input(z.object({ assetId: z.number().int().positive(), status: z.enum(["pending", "available", "quarantined", "rejected"]) })).mutation(async ({ ctx, input }) => {
     requireSupervisor(ctx.user.role);
     const db = await dbOrFail();
+    const current = await db.select({ securityStatus: fileAssets.securityStatus, scannerVerdict: fileAssets.scannerVerdict }).from(fileAssets).where(eq(fileAssets.id, input.assetId)).limit(1);
+    if (!current[0]) throw new TRPCError({ code: "NOT_FOUND", message: "File not found." });
+    if (input.status === "available" && current[0].scannerVerdict !== "clean") forbidden("A file must have a clean malware scan before it can be made available.");
     const result = await db.update(fileAssets).set({ securityStatus: input.status }).where(eq(fileAssets.id, input.assetId));
     if (!result[0].affectedRows) throw new TRPCError({ code: "NOT_FOUND", message: "File not found." });
     await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "file.security_status_changed", entityType: "file_asset", entityId: input.assetId, detail: `status=${input.status}` });

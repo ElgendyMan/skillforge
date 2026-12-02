@@ -1,0 +1,10 @@
+# Default owner for every change in the repository.
+* @ElgendyMan
+
+# Security-sensitive paths require the repository owner review.
+/.github/ @ElgendyMan
+/server/ @ElgendyMan
+/drizzle/ @ElgendyMan
+/scripts/ @ElgendyMan
+/package.json @ElgendyMan
+/pnpm-lock.yaml @ElgendyMan
