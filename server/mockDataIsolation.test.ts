@@ -166,14 +166,17 @@ describe("seeded mock-data authorization", () => {
     expect(file).toBeTruthy();
     if (!file) return;
     const originalStatus = file.securityStatus;
+    const originalVerdict = file.scannerVerdict;
     try {
       const reviewed = await supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "quarantined" });
       expect(reviewed).toEqual({ success: true, status: "quarantined" });
       await expect(candidateCaller.files.secureAccess({ assetId: file.id })).rejects.toMatchObject({ code: "FORBIDDEN" });
       await expect(candidateCaller.files.reviewSecurity({ assetId: file.id, status: "available" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "available" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await db.update(fileAssets).set({ scannerVerdict: "clean" }).where(eq(fileAssets.id, file.id));
       await supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "available" });
     } finally {
-      await db.update(fileAssets).set({ securityStatus: originalStatus }).where(eq(fileAssets.id, file.id));
+      await db.update(fileAssets).set({ securityStatus: originalStatus, scannerVerdict: originalVerdict }).where(eq(fileAssets.id, file.id));
     }
   }, 15_000);
 
