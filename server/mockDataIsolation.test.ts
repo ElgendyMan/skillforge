@@ -76,6 +76,7 @@ describe("seeded mock-data authorization", () => {
     await db.update(testQuestions).set({ prompt: changedPrompt }).where(eq(testQuestions.id, firstSnapshot.originalQuestionId));
     try {
       const candidateView = await candidateCaller.candidate.attempts.get({ attemptId });
+      await db.update(testAttempts).set({ state: "submitted" }).where(eq(testAttempts.id, attemptId));
       const companyView = await companyCaller.company.attempts.detail({ attemptId });
       const expectedPrompts = new Map(snapshots.map(snapshot => [snapshot.originalQuestionId, snapshot.prompt]));
       expect(candidateView.questions).toHaveLength(snapshots.length);
