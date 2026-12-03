@@ -25,7 +25,7 @@ import {
   tests,
   users,
 } from "../../drizzle/schema";
-import { getCompanyForUser, getDb, isCompanyMember } from "../db";
+import { getCompanyForUser, getDb, getCompanyMembership, isCompanyMember } from "../db";
 import { executeIsolated, hashCode } from "../code-execution";
 import { scanBytes } from "../malware-scanner";
 import { storageGetSignedUrl, storagePut } from "../storage";
@@ -60,6 +60,13 @@ function requireSupervisor(role: string) {
 
 function requireCompany(role: string) {
   if (role !== "company") forbidden("Company access is required.");
+}
+
+async function requireCompanyRole(userId: number, role: "owner" | "reviewer" | "any") {
+  const membership = await getCompanyMembership(userId);
+  if (!membership) forbidden("Company membership is required.");
+  if (role !== "any" && membership.membership.memberRole !== role) forbidden("This company action requires owner permission.");
+  return membership;
 }
 
 export function isEmailDeliveryConfigured() {
@@ -130,7 +137,18 @@ export function canReportTechnicalIssue(state: string) {
 }
 
 export function isAttemptExpired(expiresAt: Date, now = Date.now()) {
-  return expiresAt.getTime() < now;
+  return expiresAt.getTime() <= now;
+}
+
+export function canTransitionAttemptState(from: string, to: string) {
+  const transitions: Record<string, string[]> = {
+    in_progress: ["paused_for_technical_issue", "submitted", "expired"],
+    paused_for_technical_issue: ["in_progress", "submitted", "expired"],
+    submitted: ["under_review"],
+    under_review: [],
+    expired: [],
+  };
+  return transitions[from]?.includes(to) ?? false;
 }
 
 export function isIntegrityFlagEvent(eventType: z.infer<typeof proctoringEvent>) {
@@ -237,10 +255,9 @@ export const candidateRouter = router({
       const approvedNoCamera = await db.select({ id: accommodations.id }).from(accommodations).where(and(eq(accommodations.candidateId, ctx.user.id), eq(accommodations.type, "no_camera"), eq(accommodations.status, "approved"), or(isNull(accommodations.attemptId), eq(accommodations.attemptId, attempt.id)))).limit(1);
       const snapshotSections = await db.select().from(attemptSectionSnapshots).where(eq(attemptSectionSnapshots.attemptId, attempt.id)).orderBy(attemptSectionSnapshots.sortOrder);
       const snapshotQuestions = await db.select().from(attemptQuestionSnapshots).where(eq(attemptQuestionSnapshots.attemptId, attempt.id)).orderBy(attemptQuestionSnapshots.sortOrder);
-      const liveSections = await db.select().from(testSections).where(eq(testSections.testId, attempt.testId)).orderBy(testSections.sortOrder);
-      const liveQuestions = liveSections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, liveSections.map(section => section.id))).orderBy(testQuestions.sortOrder) : [];
-      const sections = snapshotSections.length ? snapshotSections.map(section => ({ ...section, id: section.originalSectionId })) : liveSections;
-      const questionRows = snapshotQuestions.length ? snapshotQuestions.map(question => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId })) : liveQuestions;
+      if (!snapshotSections.length || !snapshotQuestions.length) forbidden("This assessment snapshot is unavailable.");
+      const sections = snapshotSections.map(section => ({ ...section, id: section.originalSectionId }));
+      const questionRows = snapshotQuestions.map(question => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId }));
       const answers = await db.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, attempt.id));
       const safeQuestions = questionRows.map(({ correctAnswers, evaluationGuide, ...question }) => question);
       return { attempt, test: testRow[0], sections, questions: safeQuestions, answers, proctoringAlternative: Boolean(approvedNoCamera[0]) };
@@ -253,8 +270,12 @@ export const candidateRouter = router({
       const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
       if (!canSaveAttemptState(attempt.state) || isAttemptExpired(attempt.expiresAt)) forbidden("This attempt is no longer open for saving.");
       const db = await dbOrFail();
-      const questionRows = await db.select({ question: testQuestions, section: testSections }).from(testQuestions).innerJoin(testSections, eq(testQuestions.sectionId, testSections.id)).where(eq(testQuestions.id, input.questionId)).limit(1);
-      if (!questionRows[0] || questionRows[0].section.testId !== attempt.testId) forbidden();
+      const snapshotQuestion = await db.select({ question: attemptQuestionSnapshots }).from(attemptQuestionSnapshots).where(and(eq(attemptQuestionSnapshots.attemptId, attempt.id), eq(attemptQuestionSnapshots.originalQuestionId, input.questionId))).limit(1);
+      if (!snapshotQuestion[0]) forbidden("This question is not part of the assessment snapshot.");
+      if (input.fileAssetId) {
+        const asset = await db.select({ id: fileAssets.id }).from(fileAssets).where(and(eq(fileAssets.id, input.fileAssetId), eq(fileAssets.ownerUserId, ctx.user.id), eq(fileAssets.attemptId, attempt.id), eq(fileAssets.securityStatus, "available"))).limit(1);
+        if (!asset[0]) forbidden("The attached file is not owned by this attempt or is unavailable.");
+      }
       const values = { attemptId: input.attemptId, questionId: input.questionId, textAnswer: input.textAnswer ?? null, selectedOptionIds: input.selectedOptionIds ?? null, codeAnswer: input.codeAnswer ?? null, language: input.language ?? null, fileAssetId: input.fileAssetId ?? null };
       await db.insert(attemptAnswers).values(values).onDuplicateKeyUpdate({ set: { ...values, savedAt: new Date() } });
       return { savedAt: new Date() };
@@ -264,10 +285,9 @@ export const candidateRouter = router({
       const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
       if (!canSaveAttemptState(attempt.state) || isAttemptExpired(attempt.expiresAt)) forbidden("This attempt is no longer open for execution.");
       const db = await dbOrFail();
-      const questionRows = await db.select({ question: testQuestions, section: testSections }).from(testQuestions).innerJoin(testSections, eq(testQuestions.sectionId, testSections.id)).where(eq(testQuestions.id, input.questionId)).limit(1);
-      const row = questionRows[0];
-      if (!row || row.section.testId !== attempt.testId || row.question.type !== "code") forbidden("This code question is not part of the attempt.");
-      if (row.question.supportedLanguages?.length && !row.question.supportedLanguages.some(value => value.toLowerCase() === input.language.toLowerCase())) forbidden("This language is not enabled for the question.");
+      const row = await db.select().from(attemptQuestionSnapshots).where(and(eq(attemptQuestionSnapshots.attemptId, attempt.id), eq(attemptQuestionSnapshots.originalQuestionId, input.questionId))).limit(1);
+      if (!row[0] || row[0].type !== "code") forbidden("This code question is not part of the attempt snapshot.");
+      if (row[0].supportedLanguages?.length && !row[0].supportedLanguages.some(value => value.toLowerCase() === input.language.toLowerCase())) forbidden("This language is not enabled for the question.");
       try {
         const result = await executeIsolated(input);
         await db.insert(codeExecutions).values({ requestId: result.requestId, attemptId: input.attemptId, questionId: input.questionId, candidateId: ctx.user.id, language: input.language, codeSha256: hashCode(input.code), status: result.status, stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode, durationMs: result.durationMs });
@@ -283,8 +303,10 @@ export const candidateRouter = router({
       requireCandidate(ctx.user.role);
       const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
       if (!canReportTechnicalIssue(attempt.state)) forbidden("This attempt can no longer be paused.");
+      if (attempt.state === "paused_for_technical_issue") return { success: true, state: "paused_for_technical_issue" as const };
       const db = await dbOrFail();
-      await db.update(testAttempts).set({ state: "paused_for_technical_issue", technicalIssueReason: input.reason }).where(eq(testAttempts.id, input.attemptId));
+      const changed = await db.update(testAttempts).set({ state: "paused_for_technical_issue", technicalIssueReason: input.reason }).where(and(eq(testAttempts.id, input.attemptId), eq(testAttempts.state, "in_progress")));
+      if (!changed[0].affectedRows) forbidden("This attempt changed state and can no longer be paused.");
       await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "attempt.technical_issue_reported", entityType: "attempt", entityId: input.attemptId, detail: input.reason });
       return { success: true, state: "paused_for_technical_issue" as const };
     }),
@@ -299,9 +321,8 @@ export const candidateRouter = router({
       }
       const db = await dbOrFail();
       const snapshotQuestions = await db.select().from(attemptQuestionSnapshots).where(eq(attemptQuestionSnapshots.attemptId, attempt.id)).orderBy(attemptQuestionSnapshots.sortOrder);
-      const sections = await db.select().from(testSections).where(eq(testSections.testId, attempt.testId));
-      const liveQuestionRows = sections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, sections.map(section => section.id))) : [];
-      const questionRows = snapshotQuestions.length ? snapshotQuestions : liveQuestionRows;
+      if (!snapshotQuestions.length) forbidden("This assessment snapshot is unavailable.");
+      const questionRows = snapshotQuestions;
       const answers = await db.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, attempt.id));
       const answerMap = new Map(answers.map(answer => [answer.questionId, answer]));
       const autoQuestions = questionRows.filter(question => question.type === "multiple_choice" && question.correctAnswers);
@@ -313,7 +334,12 @@ export const candidateRouter = router({
       const total = autoQuestions.reduce((sum, question) => sum + question.points, 0);
       const autoScore = total ? Math.round((earned / total) * 100) : null;
       const priorityScore = computePriority(autoScore, null, attempt.integrityFlags);
-      await db.update(testAttempts).set({ state: "submitted", submittedAt: new Date(), autoScore, priorityScore, applicationStatus: "under review" }).where(eq(testAttempts.id, attempt.id));
+      const updated = await db.update(testAttempts).set({ state: "submitted", submittedAt: new Date(), autoScore, priorityScore, applicationStatus: "under review" }).where(and(eq(testAttempts.id, attempt.id), or(eq(testAttempts.state, "in_progress"), eq(testAttempts.state, "paused_for_technical_issue"))));
+      if (!updated[0].affectedRows) {
+        const current = await db.select({ state: testAttempts.state }).from(testAttempts).where(eq(testAttempts.id, attempt.id)).limit(1);
+        if (current[0]?.state === "submitted" || current[0]?.state === "under_review") return { autoScore: current[0].state === "submitted" ? autoScore : null, priorityScore, applicationStatus: "under review" as const };
+        forbidden("This attempt cannot be submitted in its current state.");
+      }
       await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "attempt.submitted", entityType: "attempt", entityId: attempt.id, detail: `testVersion=${attempt.testVersion}` });
       const testRow = await db.select().from(tests).where(eq(tests.id, attempt.testId)).limit(1);
       const members = testRow[0] ? await db.select({ userId: companyMembers.userId, email: users.email }).from(companyMembers).innerJoin(users, eq(companyMembers.userId, users.id)).where(eq(companyMembers.companyId, testRow[0].companyId)) : [];
@@ -410,24 +436,22 @@ export const companyRouter = router({
     }),
     update: protectedProcedure.input(z.object({ name: z.string().trim().min(2).max(180), description: z.string().max(5000).nullable(), website: z.string().url().max(500).nullable(), industry: z.string().max(120).nullable() })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
-      const membership = await getCompanyForUser(ctx.user.id);
-      if (!membership) forbidden();
+      const membership = await requireCompanyRole(ctx.user.id, "owner");
       const db = await dbOrFail();
       await db.update(companies).set(input).where(eq(companies.id, membership.company.id));
       return { success: true };
     }),
     uploadLogo: protectedProcedure.input(z.object({ fileName: z.string().trim().min(1).max(300), mimeType: z.string().trim().regex(/^image\/(png|jpeg|webp|svg\+xml)$/).max(160), dataBase64: z.string().min(1).max(3_000_000) })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
-      const membership = await getCompanyForUser(ctx.user.id);
-      if (!membership) forbidden();
+      const membership = await requireCompanyRole(ctx.user.id, "owner");
       const data = Buffer.from(input.dataBase64, "base64");
       if (!data.length || data.length > 2 * 1024 * 1024) throw new TRPCError({ code: "PAYLOAD_TOO_LARGE", message: "Company logos must be smaller than 2 MB." });
       const safeName = input.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const stored = await storagePut(`companies/${membership.company.id}/logo/${safeName}`, data, input.mimeType);
+      const stored = await storagePut(`public/companies/${membership.company.id}/logo/${safeName}`, data, input.mimeType);
       const db = await dbOrFail();
       await db.insert(fileAssets).values({ ownerUserId: ctx.user.id, companyId: membership.company.id, category: "company_logo", storageKey: stored.key, originalName: input.fileName, mimeType: input.mimeType, byteSize: data.length });
       await db.update(companies).set({ logoKey: stored.key }).where(eq(companies.id, membership.company.id));
-      return { url: stored.url };
+      return { url: `/public-storage/${stored.key}` };
     }),
   }),
   dashboard: protectedProcedure.query(async ({ ctx }) => {
@@ -449,8 +473,7 @@ export const companyRouter = router({
       sections: z.array(z.object({ title: z.string().trim().min(2).max(180), instructions: z.string().max(2000).nullable().optional(), questions: z.array(z.object({ type: questionType, prompt: z.string().trim().min(3).max(10000), guidance: z.string().max(3000).nullable().optional(), points: z.number().int().min(1).max(100), options: z.array(z.object({ id: z.string().min(1).max(100), label: z.string().min(1).max(500) })).max(8).nullable().optional(), correctAnswers: z.array(z.string().min(1).max(100)).max(8).nullable().optional(), evaluationGuide: z.string().max(3000).nullable().optional(), starterCode: z.string().max(20000).nullable().optional(), supportedLanguages: z.array(z.string().max(40)).max(10).nullable().optional() })).min(1).max(30) })).min(1).max(12),
     })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
-      const membership = await getCompanyForUser(ctx.user.id);
-      if (!membership) forbidden("Create a company profile before publishing a test.");
+      const membership = await requireCompanyRole(ctx.user.id, "owner");
       const db = await dbOrFail();
       return db.transaction(async tx => {
         const result = await tx.insert(tests).values({ companyId: membership.company.id, title: input.title, jobTitle: input.jobTitle ?? input.title, summary: input.summary, field: input.field, level: input.level, durationMinutes: input.durationMinutes, status: input.status, proctoringMode: input.proctoringMode, version: 1, immutable: input.status === "published", publishedAt: input.status === "published" ? new Date() : null });
@@ -478,7 +501,7 @@ export const companyRouter = router({
       const membership = await getCompanyForUser(ctx.user.id);
       if (!membership) return [];
       const db = await dbOrFail();
-      return db.select({ attempt: testAttempts, test: tests, candidate: users, profile: candidateProfiles }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(eq(tests.companyId, membership.company.id)).orderBy(desc(testAttempts.updatedAt));
+      return db.select({ attempt: testAttempts, test: tests, candidate: users, profile: candidateProfiles }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(testAttempts.updatedAt));
     }),
     review: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), score: z.number().int().min(0).max(100), decision: applicationStatus, rationale: z.string().trim().min(10).max(6000), evidenceReference: z.string().trim().max(1000).nullable().optional(), notes: z.string().max(6000).nullable().optional() })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
@@ -503,13 +526,13 @@ export const companyRouter = router({
     detail: protectedProcedure.input(z.object({ attemptId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
       const owned = await ownedCompanyAttempt(ctx.user.id, input.attemptId);
+      if (owned.attempt.state !== "submitted" && owned.attempt.state !== "under_review") forbidden("Attempt details are available after submission.");
       const db = await dbOrFail();
       const snapshotSections = await db.select().from(attemptSectionSnapshots).where(eq(attemptSectionSnapshots.attemptId, input.attemptId)).orderBy(attemptSectionSnapshots.sortOrder);
       const snapshotQuestions = await db.select().from(attemptQuestionSnapshots).where(eq(attemptQuestionSnapshots.attemptId, input.attemptId)).orderBy(attemptQuestionSnapshots.sortOrder);
-      const liveSections = await db.select().from(testSections).where(eq(testSections.testId, owned.test.id));
-      const liveQuestions = liveSections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, liveSections.map(section => section.id))) : [];
-      const sections = snapshotSections.length ? snapshotSections.map(section => ({ ...section, id: section.originalSectionId })) : liveSections;
-      const questions = snapshotQuestions.length ? snapshotQuestions.map(question => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId })) : liveQuestions;
+      if (!snapshotSections.length || !snapshotQuestions.length) forbidden("This assessment snapshot is unavailable.");
+      const sections = snapshotSections.map(section => ({ ...section, id: section.originalSectionId }));
+      const questions = snapshotQuestions.map(({ correctAnswers: _correctAnswers, evaluationGuide: _evaluationGuide, ...question }) => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId }));
       const answers = await db.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, input.attemptId));
       const session = await db.select().from(proctoringSessions).where(eq(proctoringSessions.attemptId, input.attemptId)).limit(1);
       const events = session[0] ? await db.select().from(proctoringEvents).where(eq(proctoringEvents.sessionId, session[0].id)).orderBy(proctoringEvents.occurredAt) : [];
@@ -561,7 +584,7 @@ export const fileRouter = router({
     if (ctx.user.role === "company") {
       const membership = await getCompanyForUser(ctx.user.id);
       if (!membership) return [];
-      return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).innerJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(companies, eq(tests.companyId, companies.id)).where(eq(tests.companyId, membership.company.id)).orderBy(desc(fileAssets.createdAt));
+        return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).innerJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(fileAssets.createdAt));
     }
     return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).orderBy(desc(fileAssets.createdAt)).limit(100);
   }),
@@ -617,7 +640,8 @@ export const fileRouter = router({
     if (!asset[0]) throw new TRPCError({ code: "NOT_FOUND", message: "File not found." });
     let companyMember = false;
     if (asset[0].attemptId) {
-      const attempt = await db.select({ test: tests }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(testAttempts.id, asset[0].attemptId)).limit(1);
+      const attempt = await db.select({ attempt: testAttempts, test: tests }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(testAttempts.id, asset[0].attemptId)).limit(1);
+      if (attempt[0] && ctx.user.role === "company" && !["submitted", "under_review"].includes(attempt[0].attempt.state)) forbidden("Attempt assets are unavailable before submission.");
       companyMember = Boolean(attempt[0] && await isCompanyMember(ctx.user.id, attempt[0].test.companyId));
     }
     const allowed = canAccessAttemptAsset({ role: ctx.user.role, requestingUserId: ctx.user.id, assetOwnerUserId: asset[0].ownerUserId, isCompanyMember: companyMember });

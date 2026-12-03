@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { appRouter } from "../routers";
 import type { TrpcContext } from "../_core/context";
-import { canAccessAttemptAsset, canReportTechnicalIssue, canSaveAttemptState, canTransitionApplicationStatus, computePriority, hasValidFileSignature, isAttemptExpired, isEmailDeliveryConfigured, isIntegrityFlagEvent, preferAttemptSnapshot, shouldPublishFeedbackNotification } from "./hiring";
+import { canAccessAttemptAsset, canReportTechnicalIssue, canSaveAttemptState, canTransitionApplicationStatus, canTransitionAttemptState, computePriority, hasValidFileSignature, isAttemptExpired, isEmailDeliveryConfigured, isIntegrityFlagEvent, preferAttemptSnapshot, shouldPublishFeedbackNotification } from "./hiring";
 
 const originalApiKey = process.env.RESEND_API_KEY;
 const originalFrom = process.env.RESEND_FROM_EMAIL;
@@ -62,6 +62,10 @@ describe("human-review triage", () => {
     expect(canReportTechnicalIssue("in_progress")).toBe(true);
     expect(isAttemptExpired(new Date(1_000), 1_001)).toBe(true);
     expect(isAttemptExpired(new Date(1_000), 999)).toBe(false);
+    expect(isAttemptExpired(new Date(1_000), 1_000)).toBe(true);
+    expect(canTransitionAttemptState("in_progress", "submitted")).toBe(true);
+    expect(canTransitionAttemptState("submitted", "in_progress")).toBe(false);
+    expect(canTransitionAttemptState("expired", "submitted")).toBe(false);
   });
 });
 

@@ -67,3 +67,17 @@ export async function isCompanyMember(userId: number, companyId: number) {
   ).limit(1);
   return Boolean(rows[0]);
 }
+
+export async function getCompanyMembership(userId: number, companyId?: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const filters = [eq(companyMembers.userId, userId)];
+  if (companyId !== undefined) filters.push(eq(companyMembers.companyId, companyId));
+  const rows = await db.select({ company: companies, membership: companyMembers })
+    .from(companyMembers)
+    .innerJoin(companies, eq(companyMembers.companyId, companies.id))
+    .where(and(...filters))
+    .orderBy(desc(companyMembers.createdAt))
+    .limit(1);
+  return rows[0];
+}
