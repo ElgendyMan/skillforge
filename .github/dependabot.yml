@@ -1,6 +1,7 @@
 version: 2
 updates:
-  - package-ecosystem: pnpm
+  # Dependabot uses the npm ecosystem for package.json/pnpm-lock.yaml projects.
+  - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
