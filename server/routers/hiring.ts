@@ -464,7 +464,7 @@ export const companyRouter = router({
     const [attemptCount] = await db.select({ value: count() }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(tests.companyId, companyId));
     const [pendingCount] = await db.select({ value: count() }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(and(eq(tests.companyId, companyId), eq(testAttempts.applicationStatus, "under review")));
     const [score] = await db.select({ value: avg(testAttempts.reviewerScore) }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(tests.companyId, companyId));
-    const recent = await db.select({ attempt: testAttempts, test: tests, candidate: users }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).where(eq(tests.companyId, companyId)).orderBy(desc(testAttempts.updatedAt)).limit(6);
+    const recent = await db.select({ attempt: testAttempts, test: tests, candidate: { id: users.id, name: users.name } }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).where(and(eq(tests.companyId, companyId), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(testAttempts.updatedAt)).limit(6);
     return { company: membership.company, metrics: { publishedTests: testCount.value, attempts: attemptCount.value, pendingReview: pendingCount.value, averagePerformance: Math.round(Number(score.value ?? 0)) }, recent };
   }),
   tests: router({
@@ -509,7 +509,8 @@ export const companyRouter = router({
       if (owned.attempt.state !== "submitted") forbidden("Only submitted attempts may be reviewed.");
       const db = await dbOrFail();
       const priorityScore = computePriority(owned.attempt.autoScore, input.score, owned.attempt.integrityFlags);
-      await db.update(testAttempts).set({ reviewerScore: input.score, applicationStatus: input.decision, priorityScore }).where(eq(testAttempts.id, input.attemptId));
+      const claimed = await db.update(testAttempts).set({ state: "under_review", reviewerScore: input.score, applicationStatus: input.decision, priorityScore }).where(and(eq(testAttempts.id, input.attemptId), eq(testAttempts.state, "submitted")));
+      if (!claimed[0].affectedRows) forbidden("This attempt is already being reviewed or has already been finalized.");
       await db.insert(reviews).values({ attemptId: input.attemptId, reviewerUserId: ctx.user.id, score: input.score, decision: input.decision, rationale: input.rationale, evidenceReference: input.evidenceReference ?? null, notes: input.notes ?? input.rationale }).onDuplicateKeyUpdate({ set: { reviewerUserId: ctx.user.id, score: input.score, decision: input.decision, rationale: input.rationale, evidenceReference: input.evidenceReference ?? null, notes: input.notes ?? input.rationale, reviewStatus: "completed" } });
       await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "review.decision_recorded", entityType: "attempt", entityId: input.attemptId, detail: `decision=${input.decision}; rationale=${input.rationale}` });
       if (input.decision === "accepted" || input.decision === "rejected") {
@@ -519,8 +520,12 @@ export const companyRouter = router({
         if (shouldPublishFeedbackNotification({ decision: input.decision, feedbackCount: Number(feedbackCount?.value ?? 0), notificationAlreadyExists: Boolean(existingNotification[0]) })) await db.insert(notifications).values({ userId: owned.attempt.candidateId, type: "feedback_published", title: "تم نشر ملاحظات على الكود", content: "ملاحظات مراجعة الكود أصبحت متاحة في صفحة حالة محاولاتك.", notificationKey, emailStatus: "not_configured" });
       }
       const candidate = await db.select({ email: users.email }).from(users).where(eq(users.id, owned.attempt.candidateId)).limit(1);
-      const emailStatus = await deliverEmail({ to: candidate[0]?.email ?? null, subject: "Your SkillForge application status changed", text: `Your assessment application is now ${input.decision}.`, idempotencyKey: `status-changed-${input.attemptId}-${input.decision}` });
-      await db.insert(notifications).values({ userId: owned.attempt.candidateId, type: "status_changed", title: "Application status updated", content: `Your assessment application is now ${input.decision}.`, emailStatus });
+      const statusNotificationKey = `status-changed-attempt-${input.attemptId}-${input.decision}`;
+      const existingStatusNotification = await db.select({ id: notifications.id }).from(notifications).where(eq(notifications.notificationKey, statusNotificationKey)).limit(1);
+      if (!existingStatusNotification[0]) {
+        const emailStatus = await deliverEmail({ to: candidate[0]?.email ?? null, subject: "Your SkillForge application status changed", text: `Your assessment application is now ${input.decision}.`, idempotencyKey: statusNotificationKey });
+        await db.insert(notifications).values({ userId: owned.attempt.candidateId, type: "status_changed", title: "Application status updated", content: `Your assessment application is now ${input.decision}.`, emailStatus, notificationKey: statusNotificationKey });
+      }
       return { priorityScore };
     }),
     detail: protectedProcedure.input(z.object({ attemptId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -578,15 +583,16 @@ export const proctoringRouter = router({
 export const fileRouter = router({
   listMine: protectedProcedure.query(async ({ ctx }) => {
     const db = await dbOrFail();
+    const asset = { id: fileAssets.id, attemptId: fileAssets.attemptId, category: fileAssets.category, originalName: fileAssets.originalName, mimeType: fileAssets.mimeType, byteSize: fileAssets.byteSize, securityStatus: fileAssets.securityStatus, createdAt: fileAssets.createdAt };
     if (ctx.user.role === "candidate") {
-      return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).where(eq(fileAssets.ownerUserId, ctx.user.id)).orderBy(desc(fileAssets.createdAt));
+      return db.select({ asset, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).where(eq(fileAssets.ownerUserId, ctx.user.id)).orderBy(desc(fileAssets.createdAt));
     }
     if (ctx.user.role === "company") {
       const membership = await getCompanyForUser(ctx.user.id);
       if (!membership) return [];
-        return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).innerJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(fileAssets.createdAt));
+        return db.select({ asset, test: tests, company: companies }).from(fileAssets).innerJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(fileAssets.createdAt));
     }
-    return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).orderBy(desc(fileAssets.createdAt)).limit(100);
+    return db.select({ asset, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).orderBy(desc(fileAssets.createdAt)).limit(100);
   }),
   upload: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), category: z.enum(["evidence", "code_project", "camera_recording", "screen_recording"]), fileName: z.string().trim().min(1).max(300), mimeType: z.string().trim().min(3).max(160), dataBase64: z.string().min(1).max(14_000_000) })).mutation(async ({ ctx, input }) => {
     const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);

@@ -9,9 +9,11 @@ export type ExecutionResult = { requestId: string; status: "succeeded" | "failed
 const MAX_CODE = 50_000;
 const MAX_OUTPUT = 20_000;
 const MAX_RESPONSE_BYTES = 48_000;
+const RUNNER_PROTOCOL_VERSION = 1;
 const limits = { cpuMs: 5_000, memoryMb: 128, pids: 32, outputBytes: MAX_OUTPUT, network: false } as const;
 const runnerResponseSchema = z.object({
-  requestId: z.string().uuid().optional(),
+  requestId: z.string().uuid(),
+  protocolVersion: z.literal(RUNNER_PROTOCOL_VERSION),
   status: z.enum(["succeeded", "failed", "timed_out"]),
   stdout: z.string().max(MAX_OUTPUT).optional().default(""),
   stderr: z.string().max(MAX_OUTPUT).optional().default(""),
@@ -66,12 +68,14 @@ export async function executeIsolated(input: { language: string; code: string; s
       redirect: "error",
       signal: controller.signal,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${ENV.codeRunnerToken}`, "X-Request-Id": requestId },
-      body: JSON.stringify({ requestId, language, code: input.code, stdin: input.stdin ?? "", limits }),
+      body: JSON.stringify({ requestId, protocolVersion: RUNNER_PROTOCOL_VERSION, language, code: input.code, stdin: input.stdin ?? "", limits }),
     });
     if (!response.ok) throw new Error(`runner_http_${response.status}`);
+    const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (contentType !== "application/json") throw new Error("runner_content_type_invalid");
     const parsed = runnerResponseSchema.safeParse(await readBoundedJson(response));
     if (!parsed.success) throw new Error("runner_response_invalid");
-    if (parsed.data.requestId && parsed.data.requestId !== requestId) throw new Error("runner_request_id_mismatch");
+    if (parsed.data.requestId !== requestId) throw new Error("runner_request_id_mismatch");
     return {
       requestId,
       status: parsed.data.status,
