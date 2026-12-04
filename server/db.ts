@@ -56,6 +56,9 @@ export async function getCompanyForUser(userId: number) {
     .where(eq(companyMembers.userId, userId))
     .orderBy(desc(companyMembers.createdAt))
     .limit(1);
+  // This helper selects the active/latest company context for legacy dashboard
+  // views. Resource-targeted actions must use getCompanyMembership(userId, companyId)
+  // or isCompanyMember so a role never crosses into another target company.
   return rows[0];
 }
 

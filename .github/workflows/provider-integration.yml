@@ -1,0 +1,51 @@
+name: Provider integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clamav:
+    name: real ClamAV protocol and EICAR tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NODE_ENV: test
+      RUN_REAL_CLAMAV: "true"
+      MALWARE_SCANNER_URL: tcp://127.0.0.1:3310
+      JWT_SECRET: ci-only-secret
+      VITE_APP_ID: ci-app
+      OAUTH_SERVER_URL: https://example.invalid
+      OWNER_OPEN_ID: ci-owner
+      BUILT_IN_FORGE_API_URL: https://example.invalid
+      BUILT_IN_FORGE_API_KEY: ci-only-key
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Start pinned ClamAV service on loopback only
+        run: docker compose -p skillforge-clamav -f infra/clamav/docker-compose.yml up -d --wait
+      - name: Run real provider tests
+        run: pnpm exec vitest run server/malware-scanner.real.test.ts
+      - name: Collect provider logs
+        if: always()
+        run: docker compose -p skillforge-clamav -f infra/clamav/docker-compose.yml logs --no-color > clamav-provider.log
+      - name: Upload provider evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clamav-provider-evidence
+          path: clamav-provider.log
+      - name: Stop provider
+        if: always()
+        run: docker compose -p skillforge-clamav -f infra/clamav/docker-compose.yml down -v
