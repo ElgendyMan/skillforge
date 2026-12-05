@@ -45,17 +45,17 @@ function roleLabel(role: AppRole) {
 }
 
 function AuthRequiredScreen() {
-  return <div className="grid min-h-screen place-items-center bg-[#07101f] p-6 text-center" dir="rtl"><div className="glass-panel max-w-md p-8"><p className="eyebrow">SkillForge Workspace</p><h1 className="mt-3 text-2xl font-semibold text-white">سجّل دخولك عشان تكمل</h1><p className="mt-3 text-sm leading-7 text-slate-400">المنصة بتفتح كل مساحة حسب دور الحساب وصلاحياته.</p><button onClick={() => startLogin()} className="mt-6 w-full rounded-xl bg-cyan-300 px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-cyan-200">تسجيل الدخول</button></div></div>;
+  return <div className="grid min-h-screen place-items-center bg-[#0c1b2a] p-6 text-center" dir="rtl"><div className="glass-panel max-w-md p-8"><p className="eyebrow">SkillForge Workspace</p><h1 className="mt-3 text-2xl font-semibold text-white">سجّل دخولك عشان تكمل</h1><p className="mt-3 text-sm leading-7 text-slate-400">المنصة بتفتح كل مساحة حسب دور الحساب وصلاحياته.</p><button onClick={() => startLogin()} className="mt-6 w-full rounded-xl bg-teal-300 px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-teal-200">تسجيل الدخول</button></div></div>;
 }
 
 function RoleGate({ expected, children }: { expected: AppRole; children: React.ReactNode }) {
   const { user, loading } = useAuth();
   const [, setLocation] = useLocation();
-  if (loading) return <div className="grid min-h-screen place-items-center bg-[#07101f] text-sm text-slate-400" dir="rtl">جاري تجهيز مساحتك...</div>;
+  if (loading) return <div className="grid min-h-screen place-items-center bg-[#0c1b2a] text-sm text-slate-400" dir="rtl">جاري تجهيز مساحتك...</div>;
   if (!user) return <AuthRequiredScreen />;
   if (user.role !== expected) {
     const currentRole = user.role as AppRole;
-    return <div className="grid min-h-screen place-items-center bg-[#07101f] p-6 text-center" dir="rtl"><div className="glass-panel max-w-lg p-8"><div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-amber-300/10 text-amber-200">!</div><p className="eyebrow mt-5">صلاحيات المساحة</p><h1 className="mt-3 text-2xl font-semibold text-white">المسار ده مش متاح لحسابك</h1><p className="mt-3 text-sm leading-7 text-slate-400">أنت داخل بحساب <strong className="text-slate-200">{roleLabel(currentRole)}</strong>، بينما المسار ده مخصص لـ <strong className="text-slate-200">{roleLabel(expected)}</strong>. بيانات كل مساحة محمية ومفصولة حسب الدور.</p><button onClick={() => setLocation(workspaceForRole(currentRole))} className="mt-6 w-full rounded-xl bg-cyan-300 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-cyan-200">افتح مساحة {roleLabel(currentRole)}</button></div></div>;
+    return <div className="grid min-h-screen place-items-center bg-[#0c1b2a] p-6 text-center" dir="rtl"><div className="glass-panel max-w-lg p-8"><div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-amber-300/10 text-amber-200">!</div><p className="eyebrow mt-5">صلاحيات المساحة</p><h1 className="mt-3 text-2xl font-semibold text-white">المسار ده مش متاح لحسابك</h1><p className="mt-3 text-sm leading-7 text-slate-400">أنت داخل بحساب <strong className="text-slate-200">{roleLabel(currentRole)}</strong>، بينما المسار ده مخصص لـ <strong className="text-slate-200">{roleLabel(expected)}</strong>. بيانات كل مساحة محمية ومفصولة حسب الدور.</p><button onClick={() => setLocation(workspaceForRole(currentRole))} className="mt-6 w-full rounded-xl bg-teal-300 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-teal-200">افتح مساحة {roleLabel(currentRole)}</button></div></div>;
   }
   return <>{children}</>;
 }
@@ -63,7 +63,7 @@ function RoleGate({ expected, children }: { expected: AppRole; children: React.R
 function Router() {
   // RoleGate must wrap role pages before their lazy components mount, so protected queries cannot run for another role.
   return (
-    <Suspense fallback={<div className="grid min-h-screen place-items-center bg-[#07101f] text-sm text-slate-400">جاري تحميل المساحة...</div>}><Switch>
+    <Suspense fallback={<div className="grid min-h-screen place-items-center bg-[#0c1b2a] text-sm text-slate-400">جاري تحميل المساحة...</div>}><Switch>
       <Route path={"/"} component={Home} />
       <Route path={"/discover"}><RoleGate expected="candidate"><DiscoverCatalog /></RoleGate></Route>
       <Route path={"/candidate"}><RoleGate expected="candidate"><CandidateDashboard /></RoleGate></Route>
