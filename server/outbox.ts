@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { outboxEvents } from "../drizzle/schema";
 import { getDb } from "./db";
 
-type OutboxExecutor = { insert: (...args: any[]) => any };
+type OutboxExecutor = { insert(...args: any[]): any };
 
 export type OutboxPayload = Record<string, string | number | boolean | null>;
 export type OutboxEventType =

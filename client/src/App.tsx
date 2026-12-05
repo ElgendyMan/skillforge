@@ -65,7 +65,7 @@ function Router() {
   return (
     <Suspense fallback={<div className="grid min-h-screen place-items-center bg-[#07101f] text-sm text-slate-400">جاري تحميل المساحة...</div>}><Switch>
       <Route path={"/"} component={Home} />
-      <Route path={"/discover"} component={DiscoverCatalog} />
+      <Route path={"/discover"}><RoleGate expected="candidate"><DiscoverCatalog /></RoleGate></Route>
       <Route path={"/candidate"}><RoleGate expected="candidate"><CandidateDashboard /></RoleGate></Route>
       <Route path={"/candidate/dashboard"}><Redirect to="/candidate" /></Route>
       <Route path={"/candidate/profile"}><RoleGate expected="candidate"><CandidateProfile /></RoleGate></Route>

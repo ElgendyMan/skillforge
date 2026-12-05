@@ -2,9 +2,9 @@
 
 ## Base and verification
 
-- Base/head: `40db5575a25cb92bbd02bce31e580067598b39db` plus the uncommitted SF-SH2 hardening changes in this workspace.
+- Base/head: SF-SH2 hardening is committed in `b254eb3` on PR #2; read this document with the SF-SH3 status and gap register.
 - `pnpm check`: passed.
-- `pnpm test`: passed, 57 tests.
+- `pnpm test`: passed, 62 tests; 3 real-provider ClamAV tests skipped because Docker/provider execution is unavailable in this sandbox.
 - `pnpm test:e2e`: passed, 15 tests.
 - `pnpm build`: passed, including production chunk assertions.
 - `pnpm audit:prod`: completed with 6 low-severity findings; no high-severity finding blocked the configured command.
@@ -26,7 +26,7 @@
 
 - Real ClamAV daemon integration with EICAR, malformed protocol, socket failure, and timeout evidence must run in a controlled test deployment; this sandbox only validates the adapter contract and fail-closed behavior.
 - Runner isolation claims require an adversarial test provider proving network, filesystem, CPU, memory, PID, timeout, and output limits. Express still never executes candidate code locally.
-- Transactional outbox/worker, full retakes schema/migration, persistent distributed rate limiting, storage lifecycle deletion, backup/restore, and production observability require deployment infrastructure and should not be described as completed here.
+- Transactional outbox/worker, asynchronous scan orchestration, retention state machine, and fixed-window rate limiting are implemented as code, but their production claims remain deployment-dependent until provider-backed execution, multi-instance behavior, and operational evidence exist. Full retakes schema/migration, backup/restore, and production observability still require deployment infrastructure.
 - GitHub branch protection and required checks remain repository governance evidence, not a substitute for these provider gates.
 
 The project is not declared fully secure or production-ready solely from this sandbox verification.

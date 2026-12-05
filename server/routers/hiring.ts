@@ -555,10 +555,14 @@ export const proctoringRouter = router({
   start: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), consentCamera: z.boolean(), consentScreen: z.boolean(), consentRecording: z.boolean() })).mutation(async ({ ctx, input }) => {
     requireCandidate(ctx.user.role);
     const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
+    if (attempt.state !== "in_progress") forbidden("Proctoring can only start while the attempt is open.");
     const db = await dbOrFail();
     const testRow = await db.select().from(tests).where(eq(tests.id, attempt.testId)).limit(1);
     if (!testRow[0] || testRow[0].proctoringMode === "none") forbidden("Proctoring is disabled for this test.");
-    if (testRow[0].proctoringMode === "required" && (!input.consentCamera || !input.consentScreen || !input.consentRecording)) forbidden("This test requires explicit camera, screen, and recording consent.");
+    const approvedNoCamera = await db.select({ id: accommodations.id }).from(accommodations).where(and(eq(accommodations.candidateId, ctx.user.id), or(isNull(accommodations.attemptId), eq(accommodations.attemptId, input.attemptId)), eq(accommodations.type, "no_camera"), eq(accommodations.status, "approved"))).limit(1);
+    const hasNoCameraAccommodation = Boolean(approvedNoCamera[0]);
+    if (hasNoCameraAccommodation && input.consentCamera) forbidden("This approved accommodation does not allow camera capture for this attempt.");
+    if (testRow[0].proctoringMode === "required" && ((!input.consentCamera && !hasNoCameraAccommodation) || !input.consentScreen || !input.consentRecording)) forbidden("This test requires explicit consent for the configured monitoring sources.");
     if (!input.consentCamera && !input.consentScreen && !input.consentRecording) forbidden("At least one explicit consent is required to start proctoring.");
     await db.insert(proctoringSessions).values({ attemptId: input.attemptId, candidateId: ctx.user.id, consentCamera: input.consentCamera, consentScreen: input.consentScreen, consentRecording: input.consentRecording, consentedAt: new Date() }).onDuplicateKeyUpdate({ set: { consentCamera: input.consentCamera, consentScreen: input.consentScreen, consentRecording: input.consentRecording, consentedAt: new Date(), endedAt: null } });
     const session = await db.select().from(proctoringSessions).where(eq(proctoringSessions.attemptId, input.attemptId)).limit(1);
@@ -568,7 +572,9 @@ export const proctoringRouter = router({
     requireCandidate(ctx.user.role);
     const db = await dbOrFail();
     const session = await db.select().from(proctoringSessions).where(and(eq(proctoringSessions.id, input.sessionId), eq(proctoringSessions.candidateId, ctx.user.id))).limit(1);
-    if (!session[0]) forbidden();
+    if (!session[0] || session[0].endedAt) forbidden("The monitoring session is no longer active.");
+    const attempt = await db.select({ state: testAttempts.state }).from(testAttempts).where(eq(testAttempts.id, session[0].attemptId)).limit(1);
+    if (!attempt[0] || attempt[0].state !== "in_progress") forbidden("Monitoring events are only accepted for an open attempt.");
     await db.insert(proctoringEvents).values({ sessionId: input.sessionId, eventType: input.eventType, detail: input.detail ?? null });
     if (isIntegrityFlagEvent(input.eventType)) await db.update(testAttempts).set({ integrityFlags: sql`${testAttempts.integrityFlags} + 1` }).where(eq(testAttempts.id, session[0].attemptId));
     await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "proctoring.technical_signal", entityType: "proctoring_session", entityId: input.sessionId, detail: `${input.eventType}: contextual signal only` });
@@ -579,6 +585,8 @@ export const proctoringRouter = router({
     const db = await dbOrFail();
     const rows = await db.select().from(proctoringSessions).where(and(eq(proctoringSessions.id, input.sessionId), eq(proctoringSessions.candidateId, ctx.user.id))).limit(1);
     if (!rows[0]) forbidden();
+    const attempt = await db.select({ state: testAttempts.state }).from(testAttempts).where(eq(testAttempts.id, rows[0].attemptId)).limit(1);
+    if (!attempt[0] || (attempt[0].state !== "in_progress" && attempt[0].state !== "paused_for_technical_issue")) return { success: true };
     await db.update(proctoringSessions).set({ endedAt: new Date() }).where(eq(proctoringSessions.id, input.sessionId));
     return { success: true };
   }),
