@@ -56,6 +56,9 @@ export async function getCompanyForUser(userId: number) {
     .where(eq(companyMembers.userId, userId))
     .orderBy(desc(companyMembers.createdAt))
     .limit(1);
+  // This helper selects the active/latest company context for legacy dashboard
+  // views. Resource-targeted actions must use getCompanyMembership(userId, companyId)
+  // or isCompanyMember so a role never crosses into another target company.
   return rows[0];
 }
 
@@ -66,4 +69,18 @@ export async function isCompanyMember(userId: number, companyId: number) {
     and(eq(companyMembers.userId, userId), eq(companyMembers.companyId, companyId)),
   ).limit(1);
   return Boolean(rows[0]);
+}
+
+export async function getCompanyMembership(userId: number, companyId?: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const filters = [eq(companyMembers.userId, userId)];
+  if (companyId !== undefined) filters.push(eq(companyMembers.companyId, companyId));
+  const rows = await db.select({ company: companies, membership: companyMembers })
+    .from(companyMembers)
+    .innerJoin(companies, eq(companyMembers.companyId, companies.id))
+    .where(and(...filters))
+    .orderBy(desc(companyMembers.createdAt))
+    .limit(1);
+  return rows[0];
 }

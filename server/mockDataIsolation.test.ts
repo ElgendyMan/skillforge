@@ -76,6 +76,7 @@ describe("seeded mock-data authorization", () => {
     await db.update(testQuestions).set({ prompt: changedPrompt }).where(eq(testQuestions.id, firstSnapshot.originalQuestionId));
     try {
       const candidateView = await candidateCaller.candidate.attempts.get({ attemptId });
+      await db.update(testAttempts).set({ state: "submitted" }).where(eq(testAttempts.id, attemptId));
       const companyView = await companyCaller.company.attempts.detail({ attemptId });
       const expectedPrompts = new Map(snapshots.map(snapshot => [snapshot.originalQuestionId, snapshot.prompt]));
       expect(candidateView.questions).toHaveLength(snapshots.length);
@@ -166,8 +167,10 @@ describe("seeded mock-data authorization", () => {
     expect(file).toBeTruthy();
     if (!file) return;
     const originalStatus = file.securityStatus;
-    const originalVerdict = file.scannerVerdict;
+    const [storedFile] = await db.select({ scannerVerdict: fileAssets.scannerVerdict }).from(fileAssets).where(eq(fileAssets.id, file.id)).limit(1);
+    const originalVerdict = storedFile?.scannerVerdict ?? null;
     try {
+      await db.update(fileAssets).set({ scannerVerdict: null }).where(eq(fileAssets.id, file.id));
       const reviewed = await supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "quarantined" });
       expect(reviewed).toEqual({ success: true, status: "quarantined" });
       await expect(candidateCaller.files.secureAccess({ assetId: file.id })).rejects.toMatchObject({ code: "FORBIDDEN" });

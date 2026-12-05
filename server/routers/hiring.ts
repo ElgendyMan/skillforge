@@ -25,11 +25,13 @@ import {
   tests,
   users,
 } from "../../drizzle/schema";
-import { getCompanyForUser, getDb, isCompanyMember } from "../db";
+import { getCompanyForUser, getDb, getCompanyMembership, isCompanyMember } from "../db";
 import { executeIsolated, hashCode } from "../code-execution";
-import { scanBytes } from "../malware-scanner";
 import { storageGetSignedUrl, storagePut } from "../storage";
+import { enqueueOutbox } from "../outbox";
+import { consumeSharedRateLimit, RATE_LIMIT_POLICIES } from "../rate-limit";
 import { protectedProcedure, publicProcedure, router, supervisorProcedure } from "../_core/trpc";
+import { metrics } from "../_core/metrics";
 
 const questionType = z.enum(["multiple_choice", "essay", "code", "vulnerability", "file_upload"]);
 export const applicationStatus = z.enum(["accepted", "rejected", "under review"]);
@@ -62,6 +64,13 @@ function requireCompany(role: string) {
   if (role !== "company") forbidden("Company access is required.");
 }
 
+async function requireCompanyRole(userId: number, role: "owner" | "reviewer" | "any") {
+  const membership = await getCompanyMembership(userId);
+  if (!membership) forbidden("Company membership is required.");
+  if (role !== "any" && membership.membership.memberRole !== role) forbidden("This company action requires owner permission.");
+  return membership;
+}
+
 export function isEmailDeliveryConfigured() {
   return Boolean(process.env.RESEND_API_KEY && process.env.RESEND_FROM_EMAIL);
 }
@@ -90,6 +99,17 @@ async function dbOrFail() {
   const db = await getDb();
   if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database is unavailable." });
   return db;
+}
+
+async function enforceSharedRateLimit(input: { namespace: string; subject: string; limit: number; windowMs: number; cost?: number }) {
+  try {
+    const result = await consumeSharedRateLimit(input);
+    if (!result.allowed) { metrics.rateLimitRejected(); throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Too many requests. Try again later." }); }
+    return result;
+  } catch (error) {
+    if (error instanceof TRPCError) throw error;
+    throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Security rate limiting is temporarily unavailable." });
+  }
 }
 
 async function ownedCandidateAttempt(userId: number, attemptId: number) {
@@ -130,7 +150,18 @@ export function canReportTechnicalIssue(state: string) {
 }
 
 export function isAttemptExpired(expiresAt: Date, now = Date.now()) {
-  return expiresAt.getTime() < now;
+  return expiresAt.getTime() <= now;
+}
+
+export function canTransitionAttemptState(from: string, to: string) {
+  const transitions: Record<string, string[]> = {
+    in_progress: ["paused_for_technical_issue", "submitted", "expired"],
+    paused_for_technical_issue: ["in_progress", "submitted", "expired"],
+    submitted: ["under_review"],
+    under_review: [],
+    expired: [],
+  };
+  return transitions[from]?.includes(to) ?? false;
 }
 
 export function isIntegrityFlagEvent(eventType: z.infer<typeof proctoringEvent>) {
@@ -237,10 +268,9 @@ export const candidateRouter = router({
       const approvedNoCamera = await db.select({ id: accommodations.id }).from(accommodations).where(and(eq(accommodations.candidateId, ctx.user.id), eq(accommodations.type, "no_camera"), eq(accommodations.status, "approved"), or(isNull(accommodations.attemptId), eq(accommodations.attemptId, attempt.id)))).limit(1);
       const snapshotSections = await db.select().from(attemptSectionSnapshots).where(eq(attemptSectionSnapshots.attemptId, attempt.id)).orderBy(attemptSectionSnapshots.sortOrder);
       const snapshotQuestions = await db.select().from(attemptQuestionSnapshots).where(eq(attemptQuestionSnapshots.attemptId, attempt.id)).orderBy(attemptQuestionSnapshots.sortOrder);
-      const liveSections = await db.select().from(testSections).where(eq(testSections.testId, attempt.testId)).orderBy(testSections.sortOrder);
-      const liveQuestions = liveSections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, liveSections.map(section => section.id))).orderBy(testQuestions.sortOrder) : [];
-      const sections = snapshotSections.length ? snapshotSections.map(section => ({ ...section, id: section.originalSectionId })) : liveSections;
-      const questionRows = snapshotQuestions.length ? snapshotQuestions.map(question => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId })) : liveQuestions;
+      if (!snapshotSections.length || !snapshotQuestions.length) forbidden("This assessment snapshot is unavailable.");
+      const sections = snapshotSections.map(section => ({ ...section, id: section.originalSectionId }));
+      const questionRows = snapshotQuestions.map(question => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId }));
       const answers = await db.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, attempt.id));
       const safeQuestions = questionRows.map(({ correctAnswers, evaluationGuide, ...question }) => question);
       return { attempt, test: testRow[0], sections, questions: safeQuestions, answers, proctoringAlternative: Boolean(approvedNoCamera[0]) };
@@ -253,21 +283,25 @@ export const candidateRouter = router({
       const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
       if (!canSaveAttemptState(attempt.state) || isAttemptExpired(attempt.expiresAt)) forbidden("This attempt is no longer open for saving.");
       const db = await dbOrFail();
-      const questionRows = await db.select({ question: testQuestions, section: testSections }).from(testQuestions).innerJoin(testSections, eq(testQuestions.sectionId, testSections.id)).where(eq(testQuestions.id, input.questionId)).limit(1);
-      if (!questionRows[0] || questionRows[0].section.testId !== attempt.testId) forbidden();
+      const snapshotQuestion = await db.select({ question: attemptQuestionSnapshots }).from(attemptQuestionSnapshots).where(and(eq(attemptQuestionSnapshots.attemptId, attempt.id), eq(attemptQuestionSnapshots.originalQuestionId, input.questionId))).limit(1);
+      if (!snapshotQuestion[0]) forbidden("This question is not part of the assessment snapshot.");
+      if (input.fileAssetId) {
+        const asset = await db.select({ id: fileAssets.id }).from(fileAssets).where(and(eq(fileAssets.id, input.fileAssetId), eq(fileAssets.ownerUserId, ctx.user.id), eq(fileAssets.attemptId, attempt.id), eq(fileAssets.securityStatus, "available"))).limit(1);
+        if (!asset[0]) forbidden("The attached file is not owned by this attempt or is unavailable.");
+      }
       const values = { attemptId: input.attemptId, questionId: input.questionId, textAnswer: input.textAnswer ?? null, selectedOptionIds: input.selectedOptionIds ?? null, codeAnswer: input.codeAnswer ?? null, language: input.language ?? null, fileAssetId: input.fileAssetId ?? null };
       await db.insert(attemptAnswers).values(values).onDuplicateKeyUpdate({ set: { ...values, savedAt: new Date() } });
       return { savedAt: new Date() };
     }),
     runCode: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), questionId: z.number().int().positive(), language: z.string().trim().min(1).max(40), code: z.string().max(50000), stdin: z.string().max(10000).nullable().optional() })).mutation(async ({ ctx, input }) => {
       requireCandidate(ctx.user.role);
+      await enforceSharedRateLimit({ namespace: "code-execution", subject: `candidate:${ctx.user.id}:attempt:${input.attemptId}`, ...RATE_LIMIT_POLICIES.codeExecution, cost: Math.max(1, Math.ceil(input.code.length / 10_000)) });
       const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
       if (!canSaveAttemptState(attempt.state) || isAttemptExpired(attempt.expiresAt)) forbidden("This attempt is no longer open for execution.");
       const db = await dbOrFail();
-      const questionRows = await db.select({ question: testQuestions, section: testSections }).from(testQuestions).innerJoin(testSections, eq(testQuestions.sectionId, testSections.id)).where(eq(testQuestions.id, input.questionId)).limit(1);
-      const row = questionRows[0];
-      if (!row || row.section.testId !== attempt.testId || row.question.type !== "code") forbidden("This code question is not part of the attempt.");
-      if (row.question.supportedLanguages?.length && !row.question.supportedLanguages.some(value => value.toLowerCase() === input.language.toLowerCase())) forbidden("This language is not enabled for the question.");
+      const row = await db.select().from(attemptQuestionSnapshots).where(and(eq(attemptQuestionSnapshots.attemptId, attempt.id), eq(attemptQuestionSnapshots.originalQuestionId, input.questionId))).limit(1);
+      if (!row[0] || row[0].type !== "code") forbidden("This code question is not part of the attempt snapshot.");
+      if (row[0].supportedLanguages?.length && !row[0].supportedLanguages.some(value => value.toLowerCase() === input.language.toLowerCase())) forbidden("This language is not enabled for the question.");
       try {
         const result = await executeIsolated(input);
         await db.insert(codeExecutions).values({ requestId: result.requestId, attemptId: input.attemptId, questionId: input.questionId, candidateId: ctx.user.id, language: input.language, codeSha256: hashCode(input.code), status: result.status, stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode, durationMs: result.durationMs });
@@ -283,13 +317,16 @@ export const candidateRouter = router({
       requireCandidate(ctx.user.role);
       const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
       if (!canReportTechnicalIssue(attempt.state)) forbidden("This attempt can no longer be paused.");
+      if (attempt.state === "paused_for_technical_issue") return { success: true, state: "paused_for_technical_issue" as const };
       const db = await dbOrFail();
-      await db.update(testAttempts).set({ state: "paused_for_technical_issue", technicalIssueReason: input.reason }).where(eq(testAttempts.id, input.attemptId));
+      const changed = await db.update(testAttempts).set({ state: "paused_for_technical_issue", technicalIssueReason: input.reason }).where(and(eq(testAttempts.id, input.attemptId), eq(testAttempts.state, "in_progress")));
+      if (!changed[0].affectedRows) forbidden("This attempt changed state and can no longer be paused.");
       await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "attempt.technical_issue_reported", entityType: "attempt", entityId: input.attemptId, detail: input.reason });
       return { success: true, state: "paused_for_technical_issue" as const };
     }),
     submit: protectedProcedure.input(z.object({ attemptId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       requireCandidate(ctx.user.role);
+      await enforceSharedRateLimit({ namespace: "attempt-submit", subject: `candidate:${ctx.user.id}:attempt:${input.attemptId}`, ...RATE_LIMIT_POLICIES.attemptMutation });
       const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
       if (attempt.state !== "in_progress" && attempt.state !== "paused_for_technical_issue") forbidden("This attempt has already been submitted.");
       if (isAttemptExpired(attempt.expiresAt)) {
@@ -299,27 +336,30 @@ export const candidateRouter = router({
       }
       const db = await dbOrFail();
       const snapshotQuestions = await db.select().from(attemptQuestionSnapshots).where(eq(attemptQuestionSnapshots.attemptId, attempt.id)).orderBy(attemptQuestionSnapshots.sortOrder);
-      const sections = await db.select().from(testSections).where(eq(testSections.testId, attempt.testId));
-      const liveQuestionRows = sections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, sections.map(section => section.id))) : [];
-      const questionRows = snapshotQuestions.length ? snapshotQuestions : liveQuestionRows;
+      if (!snapshotQuestions.length) forbidden("This assessment snapshot is unavailable.");
+      const questionRows = snapshotQuestions;
       const answers = await db.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, attempt.id));
       const answerMap = new Map(answers.map(answer => [answer.questionId, answer]));
       const autoQuestions = questionRows.filter(question => question.type === "multiple_choice" && question.correctAnswers);
       const earned = autoQuestions.reduce((total, question) => {
-        const candidateAnswer = answerMap.get(question.id)?.selectedOptionIds ?? [];
+        const candidateAnswer = answerMap.get(question.originalQuestionId)?.selectedOptionIds ?? [];
         const isCorrect = candidateAnswer.length === question.correctAnswers!.length && candidateAnswer.every(id => question.correctAnswers!.includes(id));
         return total + (isCorrect ? question.points : 0);
       }, 0);
       const total = autoQuestions.reduce((sum, question) => sum + question.points, 0);
       const autoScore = total ? Math.round((earned / total) * 100) : null;
       const priorityScore = computePriority(autoScore, null, attempt.integrityFlags);
-      await db.update(testAttempts).set({ state: "submitted", submittedAt: new Date(), autoScore, priorityScore, applicationStatus: "under review" }).where(eq(testAttempts.id, attempt.id));
-      await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "attempt.submitted", entityType: "attempt", entityId: attempt.id, detail: `testVersion=${attempt.testVersion}` });
-      const testRow = await db.select().from(tests).where(eq(tests.id, attempt.testId)).limit(1);
-      const members = testRow[0] ? await db.select({ userId: companyMembers.userId, email: users.email }).from(companyMembers).innerJoin(users, eq(companyMembers.userId, users.id)).where(eq(companyMembers.companyId, testRow[0].companyId)) : [];
-      for (const member of members) {
-        const emailStatus = await deliverEmail({ to: member.email, subject: "New SkillForge assessment submission", text: "A candidate submitted a technical assessment and it is ready for review in SkillForge.", idempotencyKey: `attempt-submitted-${attempt.id}-${member.userId}` });
-        await db.insert(notifications).values({ userId: member.userId, type: "attempt_submitted", title: "New assessment submission", content: "A candidate submitted a technical assessment and it is ready for review.", emailStatus });
+      const submitted = await db.transaction(async tx => {
+        const updated = await tx.update(testAttempts).set({ state: "submitted", submittedAt: new Date(), autoScore, priorityScore, applicationStatus: "under review" }).where(and(eq(testAttempts.id, attempt.id), or(eq(testAttempts.state, "in_progress"), eq(testAttempts.state, "paused_for_technical_issue"))));
+        if (!updated[0].affectedRows) return false;
+        await tx.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "attempt.submitted", entityType: "attempt", entityId: attempt.id, detail: `testVersion=${attempt.testVersion}` });
+        await enqueueOutbox({ aggregateType: "attempt", aggregateId: attempt.id, eventType: "attempt.submitted", payload: { attemptId: attempt.id, testId: attempt.testId }, idempotencyKey: `attempt-submitted-${attempt.id}` }, tx);
+        return true;
+      });
+      if (!submitted) {
+        const current = await db.select({ state: testAttempts.state }).from(testAttempts).where(eq(testAttempts.id, attempt.id)).limit(1);
+        if (current[0]?.state === "submitted" || current[0]?.state === "under_review") return { autoScore: current[0].state === "submitted" ? autoScore : null, priorityScore, applicationStatus: "under review" as const };
+        forbidden("This attempt cannot be submitted in its current state.");
       }
       return { autoScore, priorityScore, applicationStatus: "under review" as const };
     }),
@@ -410,24 +450,22 @@ export const companyRouter = router({
     }),
     update: protectedProcedure.input(z.object({ name: z.string().trim().min(2).max(180), description: z.string().max(5000).nullable(), website: z.string().url().max(500).nullable(), industry: z.string().max(120).nullable() })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
-      const membership = await getCompanyForUser(ctx.user.id);
-      if (!membership) forbidden();
+      const membership = await requireCompanyRole(ctx.user.id, "owner");
       const db = await dbOrFail();
       await db.update(companies).set(input).where(eq(companies.id, membership.company.id));
       return { success: true };
     }),
     uploadLogo: protectedProcedure.input(z.object({ fileName: z.string().trim().min(1).max(300), mimeType: z.string().trim().regex(/^image\/(png|jpeg|webp|svg\+xml)$/).max(160), dataBase64: z.string().min(1).max(3_000_000) })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
-      const membership = await getCompanyForUser(ctx.user.id);
-      if (!membership) forbidden();
+      const membership = await requireCompanyRole(ctx.user.id, "owner");
       const data = Buffer.from(input.dataBase64, "base64");
       if (!data.length || data.length > 2 * 1024 * 1024) throw new TRPCError({ code: "PAYLOAD_TOO_LARGE", message: "Company logos must be smaller than 2 MB." });
       const safeName = input.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const stored = await storagePut(`companies/${membership.company.id}/logo/${safeName}`, data, input.mimeType);
+      const stored = await storagePut(`public/companies/${membership.company.id}/logo/${safeName}`, data, input.mimeType);
       const db = await dbOrFail();
       await db.insert(fileAssets).values({ ownerUserId: ctx.user.id, companyId: membership.company.id, category: "company_logo", storageKey: stored.key, originalName: input.fileName, mimeType: input.mimeType, byteSize: data.length });
       await db.update(companies).set({ logoKey: stored.key }).where(eq(companies.id, membership.company.id));
-      return { url: stored.url };
+      return { url: `/public-storage/${stored.key}` };
     }),
   }),
   dashboard: protectedProcedure.query(async ({ ctx }) => {
@@ -440,7 +478,7 @@ export const companyRouter = router({
     const [attemptCount] = await db.select({ value: count() }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(tests.companyId, companyId));
     const [pendingCount] = await db.select({ value: count() }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(and(eq(tests.companyId, companyId), eq(testAttempts.applicationStatus, "under review")));
     const [score] = await db.select({ value: avg(testAttempts.reviewerScore) }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(tests.companyId, companyId));
-    const recent = await db.select({ attempt: testAttempts, test: tests, candidate: users }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).where(eq(tests.companyId, companyId)).orderBy(desc(testAttempts.updatedAt)).limit(6);
+    const recent = await db.select({ attempt: testAttempts, test: tests, candidate: { id: users.id, name: users.name } }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).where(and(eq(tests.companyId, companyId), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(testAttempts.updatedAt)).limit(6);
     return { company: membership.company, metrics: { publishedTests: testCount.value, attempts: attemptCount.value, pendingReview: pendingCount.value, averagePerformance: Math.round(Number(score.value ?? 0)) }, recent };
   }),
   tests: router({
@@ -449,8 +487,7 @@ export const companyRouter = router({
       sections: z.array(z.object({ title: z.string().trim().min(2).max(180), instructions: z.string().max(2000).nullable().optional(), questions: z.array(z.object({ type: questionType, prompt: z.string().trim().min(3).max(10000), guidance: z.string().max(3000).nullable().optional(), points: z.number().int().min(1).max(100), options: z.array(z.object({ id: z.string().min(1).max(100), label: z.string().min(1).max(500) })).max(8).nullable().optional(), correctAnswers: z.array(z.string().min(1).max(100)).max(8).nullable().optional(), evaluationGuide: z.string().max(3000).nullable().optional(), starterCode: z.string().max(20000).nullable().optional(), supportedLanguages: z.array(z.string().max(40)).max(10).nullable().optional() })).min(1).max(30) })).min(1).max(12),
     })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
-      const membership = await getCompanyForUser(ctx.user.id);
-      if (!membership) forbidden("Create a company profile before publishing a test.");
+      const membership = await requireCompanyRole(ctx.user.id, "owner");
       const db = await dbOrFail();
       return db.transaction(async tx => {
         const result = await tx.insert(tests).values({ companyId: membership.company.id, title: input.title, jobTitle: input.jobTitle ?? input.title, summary: input.summary, field: input.field, level: input.level, durationMinutes: input.durationMinutes, status: input.status, proctoringMode: input.proctoringMode, version: 1, immutable: input.status === "published", publishedAt: input.status === "published" ? new Date() : null });
@@ -478,7 +515,7 @@ export const companyRouter = router({
       const membership = await getCompanyForUser(ctx.user.id);
       if (!membership) return [];
       const db = await dbOrFail();
-      return db.select({ attempt: testAttempts, test: tests, candidate: users, profile: candidateProfiles }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(eq(tests.companyId, membership.company.id)).orderBy(desc(testAttempts.updatedAt));
+      return db.select({ attempt: testAttempts, test: tests, candidate: users, profile: candidateProfiles }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(testAttempts.updatedAt));
     }),
     review: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), score: z.number().int().min(0).max(100), decision: applicationStatus, rationale: z.string().trim().min(10).max(6000), evidenceReference: z.string().trim().max(1000).nullable().optional(), notes: z.string().max(6000).nullable().optional() })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
@@ -486,30 +523,25 @@ export const companyRouter = router({
       if (owned.attempt.state !== "submitted") forbidden("Only submitted attempts may be reviewed.");
       const db = await dbOrFail();
       const priorityScore = computePriority(owned.attempt.autoScore, input.score, owned.attempt.integrityFlags);
-      await db.update(testAttempts).set({ reviewerScore: input.score, applicationStatus: input.decision, priorityScore }).where(eq(testAttempts.id, input.attemptId));
-      await db.insert(reviews).values({ attemptId: input.attemptId, reviewerUserId: ctx.user.id, score: input.score, decision: input.decision, rationale: input.rationale, evidenceReference: input.evidenceReference ?? null, notes: input.notes ?? input.rationale }).onDuplicateKeyUpdate({ set: { reviewerUserId: ctx.user.id, score: input.score, decision: input.decision, rationale: input.rationale, evidenceReference: input.evidenceReference ?? null, notes: input.notes ?? input.rationale, reviewStatus: "completed" } });
-      await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "review.decision_recorded", entityType: "attempt", entityId: input.attemptId, detail: `decision=${input.decision}; rationale=${input.rationale}` });
-      if (input.decision === "accepted" || input.decision === "rejected") {
-        const [feedbackCount] = await db.select({ value: count() }).from(codeReviewComments).where(eq(codeReviewComments.attemptId, input.attemptId));
-        const notificationKey = `feedback-published-attempt-${input.attemptId}`;
-        const existingNotification = await db.select({ id: notifications.id }).from(notifications).where(eq(notifications.notificationKey, notificationKey)).limit(1);
-        if (shouldPublishFeedbackNotification({ decision: input.decision, feedbackCount: Number(feedbackCount?.value ?? 0), notificationAlreadyExists: Boolean(existingNotification[0]) })) await db.insert(notifications).values({ userId: owned.attempt.candidateId, type: "feedback_published", title: "تم نشر ملاحظات على الكود", content: "ملاحظات مراجعة الكود أصبحت متاحة في صفحة حالة محاولاتك.", notificationKey, emailStatus: "not_configured" });
-      }
-      const candidate = await db.select({ email: users.email }).from(users).where(eq(users.id, owned.attempt.candidateId)).limit(1);
-      const emailStatus = await deliverEmail({ to: candidate[0]?.email ?? null, subject: "Your SkillForge application status changed", text: `Your assessment application is now ${input.decision}.`, idempotencyKey: `status-changed-${input.attemptId}-${input.decision}` });
-      await db.insert(notifications).values({ userId: owned.attempt.candidateId, type: "status_changed", title: "Application status updated", content: `Your assessment application is now ${input.decision}.`, emailStatus });
+      await db.transaction(async tx => {
+        const claimed = await tx.update(testAttempts).set({ state: "under_review", reviewerScore: input.score, applicationStatus: input.decision, priorityScore }).where(and(eq(testAttempts.id, input.attemptId), eq(testAttempts.state, "submitted")));
+        if (!claimed[0].affectedRows) forbidden("This attempt is already being reviewed or has already been finalized.");
+        await tx.insert(reviews).values({ attemptId: input.attemptId, reviewerUserId: ctx.user.id, score: input.score, decision: input.decision, rationale: input.rationale, evidenceReference: input.evidenceReference ?? null, notes: input.notes ?? input.rationale }).onDuplicateKeyUpdate({ set: { reviewerUserId: ctx.user.id, score: input.score, decision: input.decision, rationale: input.rationale, evidenceReference: input.evidenceReference ?? null, notes: input.notes ?? input.rationale, reviewStatus: "completed" }});
+        await tx.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "review.decision_recorded", entityType: "attempt", entityId: input.attemptId, detail: `decision=${input.decision}; rationale=${input.rationale}` });
+        await enqueueOutbox({ aggregateType: "attempt", aggregateId: input.attemptId, eventType: "review.decision_recorded", payload: { attemptId: input.attemptId, candidateId: owned.attempt.candidateId, decision: input.decision }, idempotencyKey: `review-decision-${input.attemptId}-${input.decision}` }, tx);
+      });
       return { priorityScore };
     }),
     detail: protectedProcedure.input(z.object({ attemptId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
       const owned = await ownedCompanyAttempt(ctx.user.id, input.attemptId);
+      if (owned.attempt.state !== "submitted" && owned.attempt.state !== "under_review") forbidden("Attempt details are available after submission.");
       const db = await dbOrFail();
       const snapshotSections = await db.select().from(attemptSectionSnapshots).where(eq(attemptSectionSnapshots.attemptId, input.attemptId)).orderBy(attemptSectionSnapshots.sortOrder);
       const snapshotQuestions = await db.select().from(attemptQuestionSnapshots).where(eq(attemptQuestionSnapshots.attemptId, input.attemptId)).orderBy(attemptQuestionSnapshots.sortOrder);
-      const liveSections = await db.select().from(testSections).where(eq(testSections.testId, owned.test.id));
-      const liveQuestions = liveSections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, liveSections.map(section => section.id))) : [];
-      const sections = snapshotSections.length ? snapshotSections.map(section => ({ ...section, id: section.originalSectionId })) : liveSections;
-      const questions = snapshotQuestions.length ? snapshotQuestions.map(question => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId })) : liveQuestions;
+      if (!snapshotSections.length || !snapshotQuestions.length) forbidden("This assessment snapshot is unavailable.");
+      const sections = snapshotSections.map(section => ({ ...section, id: section.originalSectionId }));
+      const questions = snapshotQuestions.map(({ correctAnswers: _correctAnswers, evaluationGuide: _evaluationGuide, ...question }) => ({ ...question, id: question.originalQuestionId, sectionId: question.sectionSnapshotId }));
       const answers = await db.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, input.attemptId));
       const session = await db.select().from(proctoringSessions).where(eq(proctoringSessions.attemptId, input.attemptId)).limit(1);
       const events = session[0] ? await db.select().from(proctoringEvents).where(eq(proctoringEvents.sessionId, session[0].id)).orderBy(proctoringEvents.occurredAt) : [];
@@ -523,10 +555,14 @@ export const proctoringRouter = router({
   start: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), consentCamera: z.boolean(), consentScreen: z.boolean(), consentRecording: z.boolean() })).mutation(async ({ ctx, input }) => {
     requireCandidate(ctx.user.role);
     const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
+    if (attempt.state !== "in_progress") forbidden("Proctoring can only start while the attempt is open.");
     const db = await dbOrFail();
     const testRow = await db.select().from(tests).where(eq(tests.id, attempt.testId)).limit(1);
     if (!testRow[0] || testRow[0].proctoringMode === "none") forbidden("Proctoring is disabled for this test.");
-    if (testRow[0].proctoringMode === "required" && (!input.consentCamera || !input.consentScreen || !input.consentRecording)) forbidden("This test requires explicit camera, screen, and recording consent.");
+    const approvedNoCamera = await db.select({ id: accommodations.id }).from(accommodations).where(and(eq(accommodations.candidateId, ctx.user.id), or(isNull(accommodations.attemptId), eq(accommodations.attemptId, input.attemptId)), eq(accommodations.type, "no_camera"), eq(accommodations.status, "approved"))).limit(1);
+    const hasNoCameraAccommodation = Boolean(approvedNoCamera[0]);
+    if (hasNoCameraAccommodation && input.consentCamera) forbidden("This approved accommodation does not allow camera capture for this attempt.");
+    if (testRow[0].proctoringMode === "required" && ((!input.consentCamera && !hasNoCameraAccommodation) || !input.consentScreen || !input.consentRecording)) forbidden("This test requires explicit consent for the configured monitoring sources.");
     if (!input.consentCamera && !input.consentScreen && !input.consentRecording) forbidden("At least one explicit consent is required to start proctoring.");
     await db.insert(proctoringSessions).values({ attemptId: input.attemptId, candidateId: ctx.user.id, consentCamera: input.consentCamera, consentScreen: input.consentScreen, consentRecording: input.consentRecording, consentedAt: new Date() }).onDuplicateKeyUpdate({ set: { consentCamera: input.consentCamera, consentScreen: input.consentScreen, consentRecording: input.consentRecording, consentedAt: new Date(), endedAt: null } });
     const session = await db.select().from(proctoringSessions).where(eq(proctoringSessions.attemptId, input.attemptId)).limit(1);
@@ -536,7 +572,9 @@ export const proctoringRouter = router({
     requireCandidate(ctx.user.role);
     const db = await dbOrFail();
     const session = await db.select().from(proctoringSessions).where(and(eq(proctoringSessions.id, input.sessionId), eq(proctoringSessions.candidateId, ctx.user.id))).limit(1);
-    if (!session[0]) forbidden();
+    if (!session[0] || session[0].endedAt) forbidden("The monitoring session is no longer active.");
+    const attempt = await db.select({ state: testAttempts.state }).from(testAttempts).where(eq(testAttempts.id, session[0].attemptId)).limit(1);
+    if (!attempt[0] || attempt[0].state !== "in_progress") forbidden("Monitoring events are only accepted for an open attempt.");
     await db.insert(proctoringEvents).values({ sessionId: input.sessionId, eventType: input.eventType, detail: input.detail ?? null });
     if (isIntegrityFlagEvent(input.eventType)) await db.update(testAttempts).set({ integrityFlags: sql`${testAttempts.integrityFlags} + 1` }).where(eq(testAttempts.id, session[0].attemptId));
     await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "proctoring.technical_signal", entityType: "proctoring_session", entityId: input.sessionId, detail: `${input.eventType}: contextual signal only` });
@@ -547,6 +585,8 @@ export const proctoringRouter = router({
     const db = await dbOrFail();
     const rows = await db.select().from(proctoringSessions).where(and(eq(proctoringSessions.id, input.sessionId), eq(proctoringSessions.candidateId, ctx.user.id))).limit(1);
     if (!rows[0]) forbidden();
+    const attempt = await db.select({ state: testAttempts.state }).from(testAttempts).where(eq(testAttempts.id, rows[0].attemptId)).limit(1);
+    if (!attempt[0] || (attempt[0].state !== "in_progress" && attempt[0].state !== "paused_for_technical_issue")) return { success: true };
     await db.update(proctoringSessions).set({ endedAt: new Date() }).where(eq(proctoringSessions.id, input.sessionId));
     return { success: true };
   }),
@@ -555,17 +595,19 @@ export const proctoringRouter = router({
 export const fileRouter = router({
   listMine: protectedProcedure.query(async ({ ctx }) => {
     const db = await dbOrFail();
+    const asset = { id: fileAssets.id, attemptId: fileAssets.attemptId, category: fileAssets.category, originalName: fileAssets.originalName, mimeType: fileAssets.mimeType, byteSize: fileAssets.byteSize, securityStatus: fileAssets.securityStatus, createdAt: fileAssets.createdAt };
     if (ctx.user.role === "candidate") {
-      return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).where(eq(fileAssets.ownerUserId, ctx.user.id)).orderBy(desc(fileAssets.createdAt));
+      return db.select({ asset, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).where(eq(fileAssets.ownerUserId, ctx.user.id)).orderBy(desc(fileAssets.createdAt));
     }
     if (ctx.user.role === "company") {
       const membership = await getCompanyForUser(ctx.user.id);
       if (!membership) return [];
-      return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).innerJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(companies, eq(tests.companyId, companies.id)).where(eq(tests.companyId, membership.company.id)).orderBy(desc(fileAssets.createdAt));
+        return db.select({ asset, test: tests, company: companies }).from(fileAssets).innerJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(fileAssets.createdAt));
     }
-    return db.select({ asset: fileAssets, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).orderBy(desc(fileAssets.createdAt)).limit(100);
+    return db.select({ asset, test: tests, company: companies }).from(fileAssets).leftJoin(testAttempts, eq(fileAssets.attemptId, testAttempts.id)).leftJoin(tests, eq(testAttempts.testId, tests.id)).leftJoin(companies, eq(tests.companyId, companies.id)).orderBy(desc(fileAssets.createdAt)).limit(100);
   }),
   upload: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), category: z.enum(["evidence", "code_project", "camera_recording", "screen_recording"]), fileName: z.string().trim().min(1).max(300), mimeType: z.string().trim().min(3).max(160), dataBase64: z.string().min(1).max(14_000_000) })).mutation(async ({ ctx, input }) => {
+    await enforceSharedRateLimit({ namespace: "file-upload", subject: `candidate:${ctx.user.id}:attempt:${input.attemptId}`, ...RATE_LIMIT_POLICIES.fileUpload, cost: Math.max(1, Math.ceil(input.dataBase64.length / 1_000_000)) });
     const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
     requireCandidate(ctx.user.role);
     const data = Buffer.from(input.dataBase64, "base64");
@@ -577,28 +619,16 @@ export const fileRouter = router({
     const safeName = input.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
     const stored = await storagePut(`attempts/${attempt.id}/${ctx.user.id}/${safeName}`, data, input.mimeType);
     const db = await dbOrFail();
-    const result = await db.insert(fileAssets).values({ ownerUserId: ctx.user.id, attemptId: attempt.id, category: input.category, storageKey: stored.key, originalName: input.fileName, mimeType: input.mimeType, byteSize: data.length, sha256, securityStatus: "pending", expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) });
-    const assetId = Number(result[0].insertId);
-    await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "file.uploaded_pending_security", entityType: "file_asset", entityId: assetId, detail: `category=${input.category};sha256=${sha256}` });
-    try {
-      const scan = await scanBytes(data);
-      const securityStatus = scan.verdict === "clean" ? "available" : "quarantined";
-      await db.update(fileAssets).set({ securityStatus, scannerProvider: scan.provider, scannerVerdict: scan.verdict, scannerAttempts: 1, scannedAt: new Date(), scannerErrorCode: null }).where(eq(fileAssets.id, assetId));
-      await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: `file.scanner_${scan.verdict}`, entityType: "file_asset", entityId: assetId, detail: scan.verdict === "infected" ? scan.signature : "clamav clean" });
-      if (securityStatus === "quarantined") return { assetId, fileName: input.fileName, securityStatus: "quarantined" as const };
-    } catch (error) {
-      const errorCode = error instanceof Error ? error.message.slice(0, 120) : "scanner_unavailable";
-      await db.update(fileAssets).set({ securityStatus: "rejected", scannerAttempts: 1, scannerErrorCode: errorCode, scannedAt: new Date() }).where(eq(fileAssets.id, assetId));
-      await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "file.scanner_failed_closed", entityType: "file_asset", entityId: assetId, detail: errorCode });
-      return { assetId, fileName: input.fileName, securityStatus: "rejected" as const };
-    }
-    if (input.category === "camera_recording") {
-      await db.update(proctoringSessions).set({ cameraRecordingAssetId: assetId }).where(eq(proctoringSessions.attemptId, attempt.id));
-    }
-    if (input.category === "screen_recording") {
-      await db.update(proctoringSessions).set({ screenRecordingAssetId: assetId }).where(eq(proctoringSessions.attemptId, attempt.id));
-    }
-    return { assetId, fileName: input.fileName, securityStatus: "available" as const };
+    const assetId = await db.transaction(async tx => {
+      const result = await tx.insert(fileAssets).values({ ownerUserId: ctx.user.id, attemptId: attempt.id, category: input.category, storageKey: stored.key, originalName: input.fileName, mimeType: input.mimeType, byteSize: data.length, sha256, securityStatus: "pending", expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) });
+      const createdAssetId = Number(result[0].insertId);
+      await tx.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "file.uploaded_pending_security", entityType: "file_asset", entityId: createdAssetId, detail: `category=${input.category};sha256=${sha256}` });
+      await enqueueOutbox({ aggregateType: "file_asset", aggregateId: createdAssetId, eventType: "file.uploaded", payload: { assetId: createdAssetId, attemptId: attempt.id }, idempotencyKey: `file-uploaded-${createdAssetId}` }, tx);
+      return createdAssetId;
+    });
+    if (input.category === "camera_recording") await db.update(proctoringSessions).set({ cameraRecordingAssetId: assetId }).where(eq(proctoringSessions.attemptId, attempt.id));
+    if (input.category === "screen_recording") await db.update(proctoringSessions).set({ screenRecordingAssetId: assetId }).where(eq(proctoringSessions.attemptId, attempt.id));
+    return { assetId, fileName: input.fileName, securityStatus: "pending" as const };
   }),
   reviewSecurity: protectedProcedure.input(z.object({ assetId: z.number().int().positive(), status: z.enum(["pending", "available", "quarantined", "rejected"]) })).mutation(async ({ ctx, input }) => {
     requireSupervisor(ctx.user.role);
@@ -617,7 +647,8 @@ export const fileRouter = router({
     if (!asset[0]) throw new TRPCError({ code: "NOT_FOUND", message: "File not found." });
     let companyMember = false;
     if (asset[0].attemptId) {
-      const attempt = await db.select({ test: tests }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(testAttempts.id, asset[0].attemptId)).limit(1);
+      const attempt = await db.select({ attempt: testAttempts, test: tests }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).where(eq(testAttempts.id, asset[0].attemptId)).limit(1);
+      if (attempt[0] && ctx.user.role === "company" && !["submitted", "under_review"].includes(attempt[0].attempt.state)) forbidden("Attempt assets are unavailable before submission.");
       companyMember = Boolean(attempt[0] && await isCompanyMember(ctx.user.id, attempt[0].test.companyId));
     }
     const allowed = canAccessAttemptAsset({ role: ctx.user.role, requestingUserId: ctx.user.id, assetOwnerUserId: asset[0].ownerUserId, isCompanyMember: companyMember });

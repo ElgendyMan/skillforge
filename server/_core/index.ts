@@ -8,6 +8,9 @@ import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
+import { getDb } from "../db";
+import { renderMetrics } from "./metrics";
+import { evaluateReadiness, isWorkerHeartbeatFresh } from "./readiness";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -44,6 +47,20 @@ async function startServer() {
   app.use(express.json({ limit: "12mb" }));
   app.use(express.urlencoded({ limit: "12mb", extended: true }));
   app.get("/healthz", (_req, res) => res.status(200).json({ status: "ok" }));
+  app.get("/readyz", async (_req, res) => {
+    const db = await getDb();
+    const production = process.env.NODE_ENV === "production";
+    const heartbeatPath = process.env.WORKER_HEARTBEAT_FILE;
+    const checks = {
+      database: Boolean(db),
+      malwareScanner: Boolean(process.env.MALWARE_SCANNER_URL),
+      codeRunner: Boolean(process.env.CODE_RUNNER_URL && process.env.CODE_RUNNER_TOKEN),
+      outboxWorker: production ? isWorkerHeartbeatFresh(heartbeatPath) : process.env.WORKER_MODE === "outbox" || process.env.WORKER_MODE === undefined,
+    };
+    const readiness = evaluateReadiness({ checks, production });
+    res.status(readiness.ready ? 200 : 503).json({ status: readiness.status, checks });
+  });
+  app.get("/metrics", (_req, res) => { res.type("text/plain").send(renderMetrics()); });
   registerStorageProxy(app);
   registerOAuthRoutes(app);
   // tRPC API
