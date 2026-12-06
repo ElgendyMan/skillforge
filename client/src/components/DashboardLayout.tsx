@@ -26,8 +26,13 @@ const DEFAULT_WIDTH = 272;
 const MIN_WIDTH = 220;
 const MAX_WIDTH = 360;
 
+function readSidebarWidth() {
+  const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+  return Number.isFinite(saved) ? Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, saved)) : DEFAULT_WIDTH;
+}
+
 export default function DashboardLayout({ children, brand = "SkillForge", roleLabel = "Workspace", items = [], groups = [] }: DashboardLayoutProps) {
-  const [sidebarWidth, setSidebarWidth] = useState(() => Number(localStorage.getItem(SIDEBAR_WIDTH_KEY)) || DEFAULT_WIDTH);
+  const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
   const { loading, user } = useAuth();
 
   useEffect(() => { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth)); }, [sidebarWidth]);
@@ -36,10 +41,10 @@ export default function DashboardLayout({ children, brand = "SkillForge", roleLa
     return <div className="flex min-h-screen items-center justify-center bg-[#0c1b2a] p-6" dir="rtl"><div className="glass-panel max-w-md p-8 text-center"><p className="eyebrow">SkillForge Workspace</p><h1 className="mt-3 text-3xl font-semibold text-white">سجّل دخولك عشان تكمل</h1><p className="mt-3 text-sm leading-7 text-slate-400">المنصة بتحفظ محاولاتك وبياناتك بصورة معزولة وآمنة لكل حساب.</p><Button onClick={() => startLogin()} className="mt-7 w-full bg-teal-300 text-[#09201f] hover:bg-teal-200">تسجيل الدخول</Button></div></div>;
   }
 
-  return <SidebarProvider style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties} dir="rtl"><DashboardLayoutContent brand={brand} roleLabel={roleLabel} items={items} groups={groups} setSidebarWidth={setSidebarWidth}>{children}</DashboardLayoutContent></SidebarProvider>;
+  return <SidebarProvider style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties} dir="rtl"><DashboardLayoutContent brand={brand} roleLabel={roleLabel} items={items} groups={groups} sidebarWidth={sidebarWidth} setSidebarWidth={setSidebarWidth}>{children}</DashboardLayoutContent></SidebarProvider>;
 }
 
-function DashboardLayoutContent({ children, brand, roleLabel, items = [], groups = [], setSidebarWidth }: DashboardLayoutProps & { setSidebarWidth: (value: number) => void }) {
+function DashboardLayoutContent({ children, brand, roleLabel, items = [], groups = [], sidebarWidth, setSidebarWidth }: DashboardLayoutProps & { sidebarWidth: number; setSidebarWidth: (value: number) => void }) {
   const { user, logout } = useAuth();
   const [location, setLocation] = useLocation();
   const { setOpenMobile } = useSidebar();
@@ -49,7 +54,7 @@ function DashboardLayoutContent({ children, brand, roleLabel, items = [], groups
   const initialGroupState = useMemo(() => Object.fromEntries(groups.map(group => [group.label, group.defaultOpen ?? group.items.some(item => item.path === location)])), [groups, location]);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(initialGroupState);
 
-  useEffect(() => { setOpenGroups(previous => Object.fromEntries(groups.map(group => [group.label, previous[group.label] ?? group.defaultOpen ?? group.items.some(item => item.path === location)]))); }, [groups, location]);
+  useEffect(() => { setOpenGroups(previous => Object.fromEntries(groups.map(group => [group.label, group.items.some(item => item.path === location) || (previous[group.label] ?? group.defaultOpen ?? false)]))); }, [groups, location]);
   useEffect(() => {
     const move = (event: MouseEvent) => { if (!resizing) return; const right = sidebarRef.current?.getBoundingClientRect().right ?? event.clientX; const width = right - event.clientX; if (width >= MIN_WIDTH && width <= MAX_WIDTH) setSidebarWidth(width); };
     const up = () => setResizing(false);
@@ -70,7 +75,7 @@ function DashboardLayoutContent({ children, brand, roleLabel, items = [], groups
         </SidebarContent>
         <SidebarFooter className="p-4"><DropdownMenu><DropdownMenuTrigger asChild><button className="flex w-full items-center gap-3 rounded-xl border border-white/5 bg-white/[0.03] p-2 text-right transition-colors hover:bg-white/[0.06]"><Avatar className="h-8 w-8"><AvatarFallback className="bg-amber-400/15 text-xs text-amber-200">{user?.name?.slice(0, 1).toUpperCase() ?? "U"}</AvatarFallback></Avatar><div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden"><p className="truncate text-xs font-medium text-white">{user?.name ?? "حسابك"}</p><p className="mt-0.5 truncate text-[10px] text-slate-500">{user?.email ?? ""}</p></div></button></DropdownMenuTrigger><DropdownMenuContent align="start" className="w-48"><DropdownMenuItem onClick={logout} className="gap-2 text-destructive"><LogOut className="h-4 w-4"/>تسجيل الخروج</DropdownMenuItem></DropdownMenuContent></DropdownMenu></SidebarFooter>
       </Sidebar>
-      {!isMobile && <div className="absolute left-0 top-0 z-50 h-full w-1 cursor-col-resize hover:bg-teal-300/30" onMouseDown={() => setResizing(true)} />}
+      {!isMobile && <div role="separator" aria-label="تغيير عرض القائمة الجانبية" aria-orientation="vertical" aria-valuemin={MIN_WIDTH} aria-valuemax={MAX_WIDTH} aria-valuenow={Math.round(sidebarWidth)} tabIndex={0} className="absolute left-0 top-0 z-50 h-full w-2 cursor-col-resize focus-visible:bg-amber-300/40 hover:bg-teal-300/30" onMouseDown={() => setResizing(true)} onKeyDown={event => { if (event.key === "ArrowLeft") { event.preventDefault(); setSidebarWidth(Math.min(MAX_WIDTH, sidebarWidth + 16)); } if (event.key === "ArrowRight") { event.preventDefault(); setSidebarWidth(Math.max(MIN_WIDTH, sidebarWidth - 16)); } }} />}
     </div>
     <SidebarInset className="min-w-0 w-full max-w-full overflow-x-hidden bg-[#0c1b2a]">{isMobile && <header className="sticky top-0 z-30 flex h-16 min-w-0 items-center gap-3 border-b border-[#b79c6c]/15 bg-[#0c1b2a]/90 px-4 backdrop-blur"><SidebarTrigger className="shrink-0 text-slate-300"><PanelLeft /></SidebarTrigger><span className="truncate font-semibold text-white">{brand}</span></header>}<main className="min-h-screen min-w-0">{children}</main></SidebarInset>
   </>;

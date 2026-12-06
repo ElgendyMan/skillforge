@@ -37,6 +37,12 @@ const questionType = z.enum(["multiple_choice", "essay", "code", "vulnerability"
 export const applicationStatus = z.enum(["accepted", "rejected", "under review"]);
 const proctoringEvent = z.enum(["focus_lost", "focus_returned", "screen_stopped", "camera_stopped", "connection_lost", "connection_restored"]);
 
+const publicTest = { id: tests.id, title: tests.title, jobTitle: tests.jobTitle, summary: tests.summary, field: tests.field, level: tests.level, durationMinutes: tests.durationMinutes, status: tests.status, proctoringMode: tests.proctoringMode, attemptsAllowed: tests.attemptsAllowed, version: tests.version, publishedAt: tests.publishedAt, createdAt: tests.createdAt };
+const publicCompany = { id: companies.id, name: companies.name, slug: companies.slug, description: companies.description, website: companies.website, industry: companies.industry };
+const publicQuestion = { id: testQuestions.id, sectionId: testQuestions.sectionId, type: testQuestions.type, prompt: testQuestions.prompt, guidance: testQuestions.guidance, points: testQuestions.points, options: testQuestions.options, starterCode: testQuestions.starterCode, supportedLanguages: testQuestions.supportedLanguages, sortOrder: testQuestions.sortOrder };
+const candidateReviewProfile = { headline: candidateProfiles.headline, bio: candidateProfiles.bio, skills: candidateProfiles.skills, experience: candidateProfiles.experience, portfolioLinks: candidateProfiles.portfolioLinks };
+const candidateIdentity = { id: users.id, name: users.name };
+
 export function hasValidFileSignature(data: Buffer, mimeType: string): boolean {
   if (mimeType === "text/plain") return data.length > 0 && !data.includes(0);
   if (mimeType === "application/pdf") return data.subarray(0, 5).toString("ascii") === "%PDF-";
@@ -195,21 +201,21 @@ export const catalogRouter = router({
     if (input?.companyId) filters.push(eq(tests.companyId, input.companyId));
     if (input?.maxDuration) filters.push(sql`${tests.durationMinutes} <= ${input.maxDuration}`);
     if (input?.search) filters.push(sql`(${tests.title} LIKE ${`%${input.search}%`} OR ${tests.summary} LIKE ${`%${input.search}%`})`);
-    return db.select({ test: tests, company: companies }).from(tests).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(...filters)).orderBy(desc(tests.createdAt));
+    return db.select({ test: publicTest, company: publicCompany }).from(tests).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(...filters)).orderBy(desc(tests.createdAt));
   }),
   detail: publicProcedure.input(z.object({ testId: z.number().int().positive() })).query(async ({ input }) => {
     const db = await dbOrFail();
-    const testRow = await db.select({ test: tests, company: companies }).from(tests).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(eq(tests.id, input.testId), eq(tests.status, "published"))).limit(1);
+    const testRow = await db.select({ test: publicTest, company: publicCompany }).from(tests).innerJoin(companies, eq(tests.companyId, companies.id)).where(and(eq(tests.id, input.testId), eq(tests.status, "published"))).limit(1);
     if (!testRow[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Test not found." });
-    const sections = await db.select().from(testSections).where(eq(testSections.testId, input.testId)).orderBy(testSections.sortOrder);
-    const questions = sections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, sections.map(section => section.id))).orderBy(testQuestions.sortOrder) : [];
+    const sections = await db.select({ id: testSections.id, title: testSections.title, instructions: testSections.instructions, sortOrder: testSections.sortOrder }).from(testSections).where(eq(testSections.testId, input.testId)).orderBy(testSections.sortOrder);
+    const questions = sections.length ? await db.select(publicQuestion).from(testQuestions).where(inArray(testQuestions.sectionId, sections.map(section => section.id))).orderBy(testQuestions.sortOrder) : [];
     return { ...testRow[0], sections, questionCount: questions.length, totalPoints: questions.reduce((sum, question) => sum + question.points, 0) };
   }),
   companyPage: publicProcedure.input(z.object({ slug: z.string().trim().min(2).max(180) })).query(async ({ input }) => {
     const db = await dbOrFail();
-    const company = await db.select().from(companies).where(eq(companies.slug, input.slug)).limit(1);
+    const company = await db.select(publicCompany).from(companies).where(eq(companies.slug, input.slug)).limit(1);
     if (!company[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Company not found." });
-    const publishedTests = await db.select().from(tests).where(and(eq(tests.companyId, company[0].id), eq(tests.status, "published"))).orderBy(desc(tests.createdAt));
+    const publishedTests = await db.select(publicTest).from(tests).where(and(eq(tests.companyId, company[0].id), eq(tests.status, "published"))).orderBy(desc(tests.createdAt));
     return { company: company[0], tests: publishedTests };
   }),
 });
@@ -515,7 +521,7 @@ export const companyRouter = router({
       const membership = await getCompanyForUser(ctx.user.id);
       if (!membership) return [];
       const db = await dbOrFail();
-      return db.select({ attempt: testAttempts, test: tests, candidate: users, profile: candidateProfiles }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(testAttempts.updatedAt));
+      return db.select({ attempt: testAttempts, test: publicTest, candidate: candidateIdentity, profile: candidateReviewProfile }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(and(eq(tests.companyId, membership.company.id), inArray(testAttempts.state, ["submitted", "under_review"]))).orderBy(desc(testAttempts.updatedAt));
     }),
     review: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), score: z.number().int().min(0).max(100), decision: applicationStatus, rationale: z.string().trim().min(10).max(6000), evidenceReference: z.string().trim().max(1000).nullable().optional(), notes: z.string().max(6000).nullable().optional() })).mutation(async ({ ctx, input }) => {
       requireCompany(ctx.user.role);
@@ -545,7 +551,7 @@ export const companyRouter = router({
       const answers = await db.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, input.attemptId));
       const session = await db.select().from(proctoringSessions).where(eq(proctoringSessions.attemptId, input.attemptId)).limit(1);
       const events = session[0] ? await db.select().from(proctoringEvents).where(eq(proctoringEvents.sessionId, session[0].id)).orderBy(proctoringEvents.occurredAt) : [];
-      const candidate = await db.select({ user: users, profile: candidateProfiles }).from(users).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(eq(users.id, owned.attempt.candidateId)).limit(1);
+      const candidate = await db.select({ user: candidateIdentity, profile: candidateReviewProfile }).from(users).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(eq(users.id, owned.attempt.candidateId)).limit(1);
       return { ...owned, candidate: candidate[0], sections, questions, answers, session: session[0] ?? null, events };
     }),
   }),
@@ -555,7 +561,7 @@ export const proctoringRouter = router({
   start: protectedProcedure.input(z.object({ attemptId: z.number().int().positive(), consentCamera: z.boolean(), consentScreen: z.boolean(), consentRecording: z.boolean() })).mutation(async ({ ctx, input }) => {
     requireCandidate(ctx.user.role);
     const attempt = await ownedCandidateAttempt(ctx.user.id, input.attemptId);
-    if (attempt.state !== "in_progress") forbidden("Proctoring can only start while the attempt is open.");
+    if (attempt.state !== "in_progress" || isAttemptExpired(attempt.expiresAt)) forbidden("Proctoring can only start while the attempt is open and unexpired.");
     const db = await dbOrFail();
     const testRow = await db.select().from(tests).where(eq(tests.id, attempt.testId)).limit(1);
     if (!testRow[0] || testRow[0].proctoringMode === "none") forbidden("Proctoring is disabled for this test.");
@@ -573,8 +579,8 @@ export const proctoringRouter = router({
     const db = await dbOrFail();
     const session = await db.select().from(proctoringSessions).where(and(eq(proctoringSessions.id, input.sessionId), eq(proctoringSessions.candidateId, ctx.user.id))).limit(1);
     if (!session[0] || session[0].endedAt) forbidden("The monitoring session is no longer active.");
-    const attempt = await db.select({ state: testAttempts.state }).from(testAttempts).where(eq(testAttempts.id, session[0].attemptId)).limit(1);
-    if (!attempt[0] || attempt[0].state !== "in_progress") forbidden("Monitoring events are only accepted for an open attempt.");
+    const attempt = await db.select({ state: testAttempts.state, expiresAt: testAttempts.expiresAt }).from(testAttempts).where(eq(testAttempts.id, session[0].attemptId)).limit(1);
+    if (!attempt[0] || attempt[0].state !== "in_progress" || isAttemptExpired(attempt[0].expiresAt)) forbidden("Monitoring events are only accepted for an open and unexpired attempt.");
     await db.insert(proctoringEvents).values({ sessionId: input.sessionId, eventType: input.eventType, detail: input.detail ?? null });
     if (isIntegrityFlagEvent(input.eventType)) await db.update(testAttempts).set({ integrityFlags: sql`${testAttempts.integrityFlags} + 1` }).where(eq(testAttempts.id, session[0].attemptId));
     await db.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "proctoring.technical_signal", entityType: "proctoring_session", entityId: input.sessionId, detail: `${input.eventType}: contextual signal only` });
@@ -620,7 +626,9 @@ export const fileRouter = router({
     const stored = await storagePut(`attempts/${attempt.id}/${ctx.user.id}/${safeName}`, data, input.mimeType);
     const db = await dbOrFail();
     const assetId = await db.transaction(async tx => {
-      const result = await tx.insert(fileAssets).values({ ownerUserId: ctx.user.id, attemptId: attempt.id, category: input.category, storageKey: stored.key, originalName: input.fileName, mimeType: input.mimeType, byteSize: data.length, sha256, securityStatus: "pending", expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) });
+      // Retention periods are policy/legal inputs, not an implementation default.
+      // Keep the asset non-expiring until an approved category policy is configured.
+      const result = await tx.insert(fileAssets).values({ ownerUserId: ctx.user.id, attemptId: attempt.id, category: input.category, storageKey: stored.key, originalName: input.fileName, mimeType: input.mimeType, byteSize: data.length, sha256, securityStatus: "pending", expiresAt: null });
       const createdAssetId = Number(result[0].insertId);
       await tx.insert(auditLogs).values({ actorUserId: ctx.user.id, action: "file.uploaded_pending_security", entityType: "file_asset", entityId: createdAssetId, detail: `category=${input.category};sha256=${sha256}` });
       await enqueueOutbox({ aggregateType: "file_asset", aggregateId: createdAssetId, eventType: "file.uploaded", payload: { assetId: createdAssetId, attemptId: attempt.id }, idempotencyKey: `file-uploaded-${createdAssetId}` }, tx);
@@ -684,6 +692,6 @@ export const supervisorRouter = router({
   }),
   attempts: supervisorProcedure.query(async () => {
     const db = await dbOrFail();
-    return db.select({ attempt: testAttempts, test: tests, candidate: users, company: companies }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).innerJoin(companies, eq(tests.companyId, companies.id)).orderBy(desc(testAttempts.updatedAt)).limit(100);
+    return db.select({ attempt: testAttempts, test: publicTest, candidate: candidateIdentity, company: publicCompany }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).innerJoin(companies, eq(tests.companyId, companies.id)).orderBy(desc(testAttempts.updatedAt)).limit(100);
   }),
 });

@@ -1,5 +1,5 @@
 import { runOutboxWorker } from "./outboxWorker";
-import { processRetentionBatch } from "./retentionWorker";
+import { processRetentionBatch, retentionDryRunRequested } from "./retentionWorker";
 import { closeSync, openSync, utimesSync } from "node:fs";
 
 let stopping = false;
@@ -10,7 +10,7 @@ async function main() {
   process.on("SIGINT", () => { stopping = true; controller.abort(); });
   const mode = process.env.WORKER_MODE ?? "outbox";
   if (mode === "retention") {
-    const report = await processRetentionBatch({ dryRun: process.env.RETENTION_DRY_RUN === "true" });
+    const report = await processRetentionBatch({ dryRun: retentionDryRunRequested({ dryRun: process.env.RETENTION_DRY_RUN === "true" }) });
     console.log(JSON.stringify({ worker: "retention", report }));
     return;
   }

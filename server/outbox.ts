@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, lte, lt, or } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, lte, lt, or } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { outboxEvents } from "../drizzle/schema";
 import { getDb } from "./db";
@@ -52,7 +52,10 @@ export async function claimOutboxEvent(workerId: string) {
   )).orderBy(asc(outboxEvents.availableAt), asc(outboxEvents.id)).limit(1);
   if (!candidate[0]) return undefined;
   const leaseExpiresAt = new Date(Date.now() + LEASE_MS);
-  const claimed = await db.update(outboxEvents).set({ status: "processing", lockedAt: now, lockedBy: workerId, leaseExpiresAt, attemptCount: candidate[0].attemptCount + 1 }).where(and(
+  // lockedBy carries both the worker identity and a per-claim fencing token.
+  // A reused PID/worker name can therefore never finalize an older lease.
+  const leaseToken = `${workerId}:${randomUUID()}`;
+  const claimed = await db.update(outboxEvents).set({ status: "processing", lockedAt: now, lockedBy: leaseToken, leaseExpiresAt, attemptCount: candidate[0].attemptCount + 1 }).where(and(
     eq(outboxEvents.id, candidate[0].id),
     or(eq(outboxEvents.status, "pending"), eq(outboxEvents.status, "retry"), and(eq(outboxEvents.status, "processing"), or(isNull(outboxEvents.leaseExpiresAt), lt(outboxEvents.leaseExpiresAt, now)))),
   ));
@@ -61,18 +64,18 @@ export async function claimOutboxEvent(workerId: string) {
   return rows[0];
 }
 
-export async function markOutboxDelivered(id: number, workerId: string) {
+export async function markOutboxDelivered(id: number, leaseToken: string) {
   const db = await getDb();
   if (!db) throw new Error("Database is unavailable.");
-  await db.update(outboxEvents).set({ status: "delivered", deliveredAt: new Date(), lockedBy: null, leaseExpiresAt: null, lastErrorCode: null }).where(and(eq(outboxEvents.id, id), eq(outboxEvents.status, "processing"), eq(outboxEvents.lockedBy, workerId)));
+  await db.update(outboxEvents).set({ status: "delivered", deliveredAt: new Date(), lockedBy: null, leaseExpiresAt: null, lastErrorCode: null }).where(and(eq(outboxEvents.id, id), eq(outboxEvents.status, "processing"), eq(outboxEvents.lockedBy, leaseToken), gt(outboxEvents.leaseExpiresAt, new Date())));
 }
 
-export async function markOutboxRetry(id: number, workerId: string, errorCode: string, attemptCount: number) {
+export async function markOutboxRetry(id: number, leaseToken: string, errorCode: string, attemptCount: number) {
   const db = await getDb();
   if (!db) throw new Error("Database is unavailable.");
   const dead = attemptCount >= MAX_ATTEMPTS;
   const delayMs = Math.min(15 * 60_000, 1_000 * (2 ** Math.min(attemptCount, 10)) + Math.floor(Math.random() * 1_000));
-  await db.update(outboxEvents).set({ status: dead ? "dead" : "retry", availableAt: new Date(Date.now() + delayMs), lockedBy: null, leaseExpiresAt: null, lastErrorCode: errorCode.slice(0, MAX_ERROR_LENGTH) }).where(and(eq(outboxEvents.id, id), eq(outboxEvents.status, "processing"), eq(outboxEvents.lockedBy, workerId)));
+  await db.update(outboxEvents).set({ status: dead ? "dead" : "retry", availableAt: new Date(Date.now() + delayMs), lockedBy: null, leaseExpiresAt: null, lastErrorCode: errorCode.slice(0, MAX_ERROR_LENGTH) }).where(and(eq(outboxEvents.id, id), eq(outboxEvents.status, "processing"), eq(outboxEvents.lockedBy, leaseToken)));
 }
 
 export function sanitizeOutboxError(error: unknown) {

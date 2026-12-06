@@ -86,13 +86,15 @@ async function handleEvent(event: { eventType: string; payload: Record<string, s
 export async function processOutboxOnce(workerId = `outbox-${process.pid}`) {
   const event = await claimOutboxEvent(workerId);
   if (!event) return { processed: false as const };
+  const leaseToken = event.lockedBy;
+  if (!leaseToken) return { processed: false as const };
   try {
     await handleEvent({ eventType: event.eventType, payload: event.payload });
-    await markOutboxDelivered(event.id, workerId);
+    await markOutboxDelivered(event.id, leaseToken);
     return { processed: true as const, eventId: event.eventId, status: "delivered" as const };
   } catch (error) {
     const code = sanitizeOutboxError(error);
-    await markOutboxRetry(event.id, workerId, code, event.attemptCount);
+    await markOutboxRetry(event.id, leaseToken, code, event.attemptCount);
     const db = await getDb();
     if (db) await db.insert(auditLogs).values({ actorUserId: null, action: event.attemptCount >= 8 ? "outbox.dead_lettered" : "outbox.retry_scheduled", entityType: "outbox_event", entityId: event.id, detail: code });
     return { processed: true as const, eventId: event.eventId, status: event.attemptCount >= 8 ? "dead" as const : "retry" as const };
@@ -103,7 +105,8 @@ export async function runOutboxWorker(input: { pollMs?: number; concurrency?: nu
   const pollMs = Math.max(250, input.pollMs ?? 1_000);
   const concurrency = Math.max(1, Math.min(10, input.concurrency ?? 2));
   while (!input.signal?.aborted) {
-    const results = await Promise.all(Array.from({ length: concurrency }, () => processOutboxOnce()));
-    if (!results.some(result => result.processed)) await new Promise(resolve => setTimeout(resolve, pollMs));
+    const results = await Promise.allSettled(Array.from({ length: concurrency }, () => processOutboxOnce()));
+    const processed = results.some(result => result.status === "fulfilled" && result.value.processed);
+    if (!processed) await new Promise(resolve => setTimeout(resolve, pollMs));
   }
 }
