@@ -4,6 +4,7 @@ import {
   json,
   mysqlEnum,
   mysqlTable,
+  index,
   text,
   timestamp,
   unique,
@@ -195,8 +196,13 @@ export const fileAssets = mysqlTable("fileAssets", {
   scannerAttempts: int("scannerAttempts").default(0).notNull(),
   scannedAt: timestamp("scannedAt"),
   expiresAt: timestamp("expiresAt"),
+  legalHold: boolean("legalHold").default(false).notNull(),
+  deletionStatus: mysqlEnum("deletionStatus", ["not_due", "pending", "processing", "deleted", "failed"]).default("not_due").notNull(),
+  deletionAttempts: int("deletionAttempts").default(0).notNull(),
+  deletionErrorCode: varchar("deletionErrorCode", { length: 120 }),
+  deletedAt: timestamp("deletedAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+}, table => [index("file_assets_retention_idx").on(table.deletionStatus, table.legalHold, table.expiresAt)]);
 
 export const codeExecutions = mysqlTable("codeExecutions", {
   id: int("id").autoincrement().primaryKey(),
@@ -307,6 +313,36 @@ export const auditLogs = mysqlTable("auditLogs", {
   detail: text("detail"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
 });
+
+export const outboxEvents = mysqlTable("outboxEvents", {
+  id: int("id").autoincrement().primaryKey(),
+  eventId: varchar("eventId", { length: 64 }).notNull().unique(),
+  aggregateType: varchar("aggregateType", { length: 80 }).notNull(),
+  aggregateId: int("aggregateId").notNull(),
+  eventType: varchar("eventType", { length: 120 }).notNull(),
+  schemaVersion: int("schemaVersion").default(1).notNull(),
+  payload: json("payload").$type<Record<string, string | number | boolean | null>>().notNull(),
+  idempotencyKey: varchar("idempotencyKey", { length: 220 }).notNull().unique(),
+  status: mysqlEnum("status", ["pending", "processing", "delivered", "retry", "dead"]).default("pending").notNull(),
+  attemptCount: int("attemptCount").default(0).notNull(),
+  availableAt: timestamp("availableAt").defaultNow().notNull(),
+  lockedAt: timestamp("lockedAt"),
+  lockedBy: varchar("lockedBy", { length: 120 }),
+  leaseExpiresAt: timestamp("leaseExpiresAt"),
+  lastErrorCode: varchar("lastErrorCode", { length: 160 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  deliveredAt: timestamp("deliveredAt"),
+}, table => [index("outbox_claim_idx").on(table.status, table.availableAt, table.leaseExpiresAt)]);
+
+export const rateLimitBuckets = mysqlTable("rateLimitBuckets", {
+  id: int("id").autoincrement().primaryKey(),
+  bucketKey: varchar("bucketKey", { length: 220 }).notNull().unique(),
+  windowStartedAt: timestamp("windowStartedAt").notNull(),
+  requestCount: int("requestCount").default(0).notNull(),
+  expiresAt: timestamp("expiresAt").notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+}, table => [index("rate_limit_expiry_idx").on(table.expiresAt)]);
 
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;

@@ -12,6 +12,8 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "audit:prod": "pnpm audit --prod --audit-level=high",
+    "worker": "NODE_ENV=production tsx server/workers/index.ts",
+    "worker:retention:dry-run": "NODE_ENV=production WORKER_MODE=retention RETENTION_DRY_RUN=true tsx server/workers/index.ts",
     "db:push": "drizzle-kit generate && drizzle-kit migrate",
     "export:project": "node scripts/create-project-export.mjs"
   },
