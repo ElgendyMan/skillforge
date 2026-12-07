@@ -27,6 +27,7 @@ export async function enqueueOutbox(input: {
 }, executor?: OutboxExecutor) {
   const db = executor ?? await getDb();
   if (!db) throw new Error("Database is unavailable.");
+  const dbExecutor = db as unknown as NonNullable<Awaited<ReturnType<typeof getDb>>>;
   const eventId = randomUUID();
   await db.insert(outboxEvents).values({
     eventId,
@@ -39,6 +40,14 @@ export async function enqueueOutbox(input: {
     status: "pending",
     availableAt: new Date(),
   }).onDuplicateKeyUpdate({ set: { updatedAt: new Date() } });
+  // A re-enqueue of a dead-lettered event must be allowed to become pending
+  // again (for example after a supervisor requests a file rescan). Delivered or
+  // in-flight events are left untouched. MySQL evaluates ON DUPLICATE assignments
+  // in order, so reset explicitly instead of relying on expression ordering.
+  const existing = await dbExecutor.select({ id: outboxEvents.id, status: outboxEvents.status }).from(outboxEvents).where(eq(outboxEvents.idempotencyKey, input.idempotencyKey)).limit(1);
+  if (existing[0]?.status === "dead") {
+    await dbExecutor.update(outboxEvents).set({ status: "pending", attemptCount: 0, lastErrorCode: null, availableAt: new Date() }).where(eq(outboxEvents.id, existing[0].id));
+  }
   return eventId;
 }
 

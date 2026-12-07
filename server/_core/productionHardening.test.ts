@@ -11,10 +11,12 @@ describe("production hardening", () => {
   it("keeps health checks, response hardening, and bounded body parsing enabled", () => {
     expect(indexSource).toContain('app.disable("x-powered-by")');
     expect(indexSource).toContain('app.get("/healthz"');
-    expect(indexSource).toContain('express.json({ limit: "12mb" })');
+    expect(indexSource).toContain('express.json({ limit: "16mb" })');
     expect(indexSource).toContain('"X-Content-Type-Options", "nosniff"');
     expect(indexSource).toContain('"X-Frame-Options", "DENY"');
     expect(indexSource).toContain('"Permissions-Policy", "camera=(self), microphone=(), geolocation=(), payment=()"');
+    expect(indexSource).toContain("Content-Security-Policy");
+    expect(indexSource).toContain("METRICS_TOKEN");
   });
 
   it("keeps the storage proxy and SPA fallback compatible with Express 5", () => {

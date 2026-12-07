@@ -38,6 +38,26 @@ Candidate queries are restricted to the authenticated candidate. Company queries
 
 Appeals are candidate-owned, scoped to the candidate's own attempt, and open only after a final decision. Accommodation requests are candidate-owned and may be attached to an attempt or requested before one exists. An approved no-camera request is respected by the candidate attempt read path; other accommodation types remain workflow records until an operator or company policy fulfills them.
 
+A supervisor can move an appeal between `in_review`, `resolved`, and `withdrawn`, and must provide a written resolution for `resolved`. A supervisor can mark an accommodation request `approved`, `denied`, or `fulfilled`. Both actions write an audit record and notify the candidate in-platform. The appeal does not change the original human decision automatically; the company must re-review if the appeal result requires it.
+
+## Retakes and test lifecycle
+
+A test declares `attemptsAllowed` (1–10). Starting a test returns the existing open attempt if one exists, returns the latest attempt with `attemptsExhausted: true` when the allowance is used, and otherwise creates a new attempt with an incrementing `attemptNumber` and a fresh snapshot. Starting two attempts concurrently is serialized by a row lock on the test.
+
+Draft tests can be rewritten by the company owner. Publishing makes the test immutable; archiving hides it from discovery without deleting submitted attempts; restoring an archived test returns it to draft. A published test cannot be edited in place, and an attempt snapshot remains frozen even if a later draft is created from the same content.
+
+## Company membership
+
+A company owner can invite an existing SkillForge account by email as a `reviewer`, change a member's role, or remove a member. A company must keep at least one owner; a member cannot remove their own membership. Reviewers see the same company-scoped attempts and cannot edit tests or manage members.
+
+## File security operations
+
+Uploaded evidence starts `pending` and is scanned by the outbox worker through the configured ClamAV endpoint. `files.rescan` requeues a pending, quarantined, or rejected asset with a fresh idempotency key. A supervisor can quarantine or reject a file. Releasing a file to `available` requires a clean scan when a scanner is configured. When no scanner is configured, a supervisor may release a file only with an explicit written reason, which is stored in the audit log; this is a development/demo escape hatch and must not replace a real scanner in production.
+
+## Operations
+
+The web server and the outbox worker are separate processes. `/readyz` reports database, scanner, runner, and worker heartbeat state and returns `503` when a required provider is missing. `/metrics` requires `METRICS_TOKEN` in production. The production build keeps all third-party packages in vendor chunks so shared UI chunks cannot create circular imports at startup.
+
 ## Production checklist
 
 Before enabling real hiring use, verify: OAuth-only authentication in production; database migration state; snapshot coverage for all legacy attempts; object-storage lifecycle deletion; malware/content scanning policy; sandbox isolation for every enabled code language; rate limits; audit-log retention; email sender verification; export redaction; accessibility review; incident response; and a human review policy approved by the operating organization.

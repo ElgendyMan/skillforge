@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, count, eq } from "drizzle-orm";
 import { auditLogs, codeReviewComments, companyMembers, fileAssets, notifications, testAttempts, tests, users } from "../../drizzle/schema";
 import { getDb } from "../db";
 import { deliverEmail } from "../email";
@@ -52,8 +52,9 @@ async function handleReviewDecision(payload: Record<string, string | number | bo
   const emailStatus = await deliverEmail({ to: attempt[0].email, subject: "Your SkillForge application status changed", text: `Your assessment application is now ${decision}.`, idempotencyKey: notificationKey });
   await db.update(notifications).set({ emailStatus }).where(and(eq(notifications.notificationKey, notificationKey), eq(notifications.userId, attempt[0].attempt.candidateId)));
   if (decision === "accepted" || decision === "rejected") {
-    const [feedback] = await db.select({ count: codeReviewComments.id }).from(codeReviewComments).where(eq(codeReviewComments.attemptId, attemptId)).limit(1);
-    if (feedback) {
+    const [feedback] = await db.select({ value: count() }).from(codeReviewComments).where(eq(codeReviewComments.attemptId, attemptId)).limit(1);
+    const feedbackCount = Number(feedback?.value ?? 0);
+    if (feedbackCount > 0) {
       const feedbackKey = `feedback-published-attempt-${attemptId}`;
       await db.insert(notifications).values({ userId: attempt[0].attempt.candidateId, type: "feedback_published", title: "تم نشر ملاحظات على الكود", content: "ملاحظات مراجعة الكود أصبحت متاحة في صفحة حالة محاولاتك.", notificationKey: feedbackKey, emailStatus: "not_configured" }).onDuplicateKeyUpdate({ set: { notificationKey: feedbackKey } });
     }

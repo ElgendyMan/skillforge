@@ -12,7 +12,9 @@ async function main() {
   if (mode === "retention") {
     const report = await processRetentionBatch({ dryRun: retentionDryRunRequested({ dryRun: process.env.RETENTION_DRY_RUN === "true" }) });
     console.log(JSON.stringify({ worker: "retention", report }));
-    return;
+    // A retention run is a one-shot job. Close the process explicitly because
+    // the shared MySQL pool keeps the event loop alive.
+    process.exit(0);
   }
   const heartbeatPath = process.env.WORKER_HEARTBEAT_FILE;
   const writeHeartbeat = () => {
@@ -30,7 +32,9 @@ async function main() {
   const heartbeatTimer = heartbeatPath ? setInterval(writeHeartbeat, 30_000) : undefined;
   await runOutboxWorker({ pollMs: Number(process.env.OUTBOX_POLL_MS ?? 1000), concurrency: Number(process.env.OUTBOX_CONCURRENCY ?? 2), signal: controller.signal });
   if (heartbeatTimer) clearInterval(heartbeatTimer);
-  if (stopping) process.exitCode = 0;
+  // The shared MySQL pool keeps the event loop alive; exit explicitly after a
+  // clean shutdown signal.
+  process.exit(0);
 }
 
-void main().catch(error => { console.error("worker_failed", error instanceof Error ? error.message : "unknown"); process.exitCode = 1; });
+void main().catch(error => { console.error("worker_failed", error instanceof Error ? error.message : "unknown"); process.exit(1); });

@@ -173,10 +173,16 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return;
           if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react-core";
-          if (id.includes("@trpc") || id.includes("@tanstack/react-query") || id.includes("superjson")) return "data-client";
+          if (id.includes("@tanstack") || id.includes("@trpc") || id.includes("superjson")) return "data-client";
           if (id.includes("@radix-ui")) return "radix-ui";
           if (id.includes("lucide-react")) return "icons";
           if (id.includes("recharts") || id.includes("d3-")) return "charts";
+          // Keep every remaining dependency out of the application chunks.
+          // Otherwise Rollup can place a library used by a shared UI chunk (for
+          // example class-variance-authority) into the entry chunk, creating a
+          // circular import that throws "Cannot access 'x' before initialization"
+          // at production startup.
+          return "vendor";
         },
       },
     },

@@ -211,19 +211,21 @@ class SDKServer {
       });
       const { openId, appId, name } = payload as Record<string, unknown>;
 
-      if (
-        !isNonEmptyString(openId) ||
-        !isNonEmptyString(appId) ||
-        !isNonEmptyString(name)
-      ) {
+      if (!isNonEmptyString(openId) || !isNonEmptyString(appId)) {
         console.warn("[Auth] Session payload missing required fields");
+        return null;
+      }
+      if (ENV.appId && appId !== ENV.appId) {
+        console.warn("[Auth] Session appId does not match this deployment");
         return null;
       }
 
       return {
         openId,
         appId,
-        name,
+        // A real account may legitimately have no display name. The session is
+        // still valid; the profile shows a fallback until a name is provided.
+        name: isNonEmptyString(name) ? name : "",
       };
     } catch (error) {
       console.warn("[Auth] Session verification failed", String(error));

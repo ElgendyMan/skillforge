@@ -105,10 +105,12 @@ export const testAttempts = mysqlTable("testAttempts", {
   candidateId: int("candidateId").notNull(),
   state: mysqlEnum("state", ["in_progress", "paused_for_technical_issue", "submitted", "expired", "under_review"]).default("in_progress").notNull(),
   applicationStatus: mysqlEnum("applicationStatus", ["accepted", "rejected", "under review"]).default("under review").notNull(),
+  attemptNumber: int("attemptNumber").default(1).notNull(),
   startedAt: timestamp("startedAt").defaultNow().notNull(),
   submittedAt: timestamp("submittedAt"),
   expiresAt: timestamp("expiresAt").notNull(),
   graceEndsAt: timestamp("graceEndsAt"),
+  pausedAt: timestamp("pausedAt"),
   technicalIssueReason: text("technicalIssueReason"),
   testVersion: int("testVersion").default(1).notNull(),
   autoScore: int("autoScore"),
@@ -116,7 +118,7 @@ export const testAttempts = mysqlTable("testAttempts", {
   priorityScore: int("priorityScore").default(0).notNull(),
   integrityFlags: int("integrityFlags").default(0).notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-}, table => [unique("attempt_candidate_test_unique").on(table.testId, table.candidateId)]);
+}, table => [index("attempt_candidate_test_idx").on(table.testId, table.candidateId)]);
 
 export const attemptSectionSnapshots = mysqlTable("attemptSectionSnapshots", {
   id: int("id").autoincrement().primaryKey(),

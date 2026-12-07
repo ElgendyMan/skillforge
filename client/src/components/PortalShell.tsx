@@ -1,5 +1,5 @@
 import DashboardLayout, { type DashboardNavGroup, type DashboardNavItem } from "@/components/DashboardLayout";
-import { Bell, BriefcaseBusiness, ClipboardCheck, Compass, GitCompareArrows, LayoutDashboard, LockKeyhole, PlusSquare, ShieldCheck, UserRound } from "lucide-react";
+import { Bell, BriefcaseBusiness, ClipboardCheck, Compass, FileWarning, GitCompareArrows, LayoutDashboard, LockKeyhole, MessageSquareText, PlusSquare, ShieldCheck, UserRound, UsersRound } from "lucide-react";
 
 type WorkspaceRole = "candidate" | "company" | "supervisor";
 
@@ -26,6 +26,7 @@ const menus: Record<WorkspaceRole, { primary: DashboardNavItem[]; groups: Dashbo
     groups: [{ label: "إدارة الشركة", defaultOpen: false, items: [
       { icon: BriefcaseBusiness, label: "اختباراتنا", path: "/company/tests" },
       { icon: UserRound, label: "ملف الشركة", path: "/company/profile" },
+      { icon: UsersRound, label: "فريق المراجعة", path: "/company/members" },
       { icon: Bell, label: "التنبيهات", path: "/company/notifications" },
       { icon: LockKeyhole, label: "ملفات المراجعة", path: "/company/files" },
     ] }],
@@ -34,6 +35,8 @@ const menus: Record<WorkspaceRole, { primary: DashboardNavItem[]; groups: Dashbo
     primary: [
       { icon: ShieldCheck, label: "الإشراف", path: "/supervisor" },
       { icon: ClipboardCheck, label: "سجل المحاولات", path: "/supervisor/attempts" },
+      { icon: MessageSquareText, label: "طلبات المراجعة", path: "/supervisor/appeals" },
+      { icon: FileWarning, label: "فحص الملفات", path: "/supervisor/files" },
     ],
     groups: [],
   },

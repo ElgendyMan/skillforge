@@ -32,7 +32,7 @@ async function comparisonRowsForCompany(userId: number, filters: ComparisonFilte
   if (filters.jobTitle) conditions.push(or(eq(tests.jobTitle, filters.jobTitle), eq(tests.title, filters.jobTitle))!);
   if (filters.submittedFrom) conditions.push(gte(testAttempts.submittedAt, filters.submittedFrom));
   if (filters.submittedTo) conditions.push(lte(testAttempts.submittedAt, filters.submittedTo));
-  const rows = await db.select({ attempt: testAttempts, test: tests, candidate: users, profile: candidateProfiles }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(and(...conditions));
+  const rows = await db.select({ attempt: testAttempts, test: tests, candidate: { id: users.id, name: users.name }, profile: { headline: candidateProfiles.headline, skills: candidateProfiles.skills } }).from(testAttempts).innerJoin(tests, eq(testAttempts.testId, tests.id)).innerJoin(users, eq(testAttempts.candidateId, users.id)).leftJoin(candidateProfiles, eq(candidateProfiles.userId, users.id)).where(and(...conditions));
   const testIds = Array.from(new Set(rows.map(row => row.test.id)));
   const sections = testIds.length ? await db.select().from(testSections).where(inArray(testSections.testId, testIds)) : [];
   const questions = sections.length ? await db.select().from(testQuestions).where(inArray(testQuestions.sectionId, sections.map(section => section.id))) : [];

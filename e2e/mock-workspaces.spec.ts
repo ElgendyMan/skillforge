@@ -29,16 +29,31 @@ test.describe("seeded role workspaces", () => {
       await expect(page).toHaveURL(new RegExp(`${fixture.navPath}$`));
 
       if (fixture.role === "candidate") {
-        const startButton = page.getByRole("button", { name: /^ابدأ$/ }).first();
-        await expect(startButton).toBeVisible();
-        await startButton.click();
-        await expect(page.getByRole("heading", { name: "قبل ما تبدأ الاختبار" })).toBeVisible();
-        await expect(page.getByText("القرار النهائي بشري وليس قرارًا آليًا")).toBeVisible();
-        await expect(page.getByText(/بعد قرار نهائي بالقبول أو الرفض تقدر تفتح اعتراضًا/)).toBeVisible();
-        await expect(page.getByText("عندك تسهيل بدون كاميرا معتمد؛ مش هنطلب موافقة كاميرا لهذه المحاولة.")).toBeVisible();
-        await expect(page.getByText(/الإشارات سياق للمراجع وليست ضمانًا ضد الغش/)).toBeVisible();
-        await page.getByRole("button", { name: "موافق وابدأ" }).click();
-        await expect(page).toHaveURL(/\/attempt\/\d+$/);
+        // The seeded candidate already has attempts on some tests. A completed
+        // attempt now opens a terminal screen (correct production behavior), so
+        // walk the catalog from the newest entry until a fresh/open attempt
+        // opens the actual runner.
+        let openedRunner = false;
+        const startButtons = page.getByRole("button", { name: /^ابدأ$/ });
+        await expect(startButtons.first()).toBeVisible();
+        const startCount = await startButtons.count();
+        for (let index = startCount - 1; index >= 0; index -= 1) {
+          await page.goto("/discover");
+          await expect(page.getByRole("button", { name: /^ابدأ$/ }).first()).toBeVisible();
+          await page.getByRole("button", { name: /^ابدأ$/ }).nth(index).click();
+          await expect(page.getByRole("heading", { name: "قبل ما تبدأ الاختبار" })).toBeVisible();
+          await expect(page.getByText("القرار النهائي بشري وليس قرارًا آليًا")).toBeVisible();
+          await expect(page.getByText(/بعد قرار نهائي بالقبول أو الرفض تقدر تفتح اعتراضًا/)).toBeVisible();
+          await expect(page.getByText("عندك تسهيل بدون كاميرا معتمد؛ مش هنطلب موافقة كاميرا لهذه المحاولة.")).toBeVisible();
+          await expect(page.getByText(/الإشارات سياق للمراجع وليست ضمانًا ضد الغش/)).toBeVisible();
+          await page.getByRole("button", { name: "موافق وابدأ" }).click();
+          await expect(page).toHaveURL(/\/attempt\/\d+$/);
+          const terminal = page.getByText(/تم تسليم المحاولة|انتهت صلاحية المحاولة/);
+          if (await terminal.isVisible().catch(() => false)) continue;
+          openedRunner = true;
+          break;
+        }
+        expect(openedRunner).toBe(true);
         await expect(page.getByText(/تشغيل الكود خدمة تعتمد على مزود التنفيذ/)).toBeVisible();
         await expect(page.getByRole("button", { name: "المراقبة" })).toHaveCount(0);
         await expect(page.getByRole("button", { name: "مشكلة تقنية" })).toBeVisible();

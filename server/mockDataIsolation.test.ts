@@ -175,7 +175,11 @@ describe("seeded mock-data authorization", () => {
       expect(reviewed).toEqual({ success: true, status: "quarantined" });
       await expect(candidateCaller.files.secureAccess({ assetId: file.id })).rejects.toMatchObject({ code: "FORBIDDEN" });
       await expect(candidateCaller.files.reviewSecurity({ assetId: file.id, status: "available" })).rejects.toMatchObject({ code: "FORBIDDEN" });
-      await expect(supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "available" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "available" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      // When no malware scanner is configured, a supervisor may release a file
+      // only with an explicit audited reason. This keeps development/demo usable
+      // while production stays fail-closed behind a real scanner.
+      await supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "available", reason: "Manual review of a known-safe development fixture." });
       await db.update(fileAssets).set({ scannerVerdict: "clean" }).where(eq(fileAssets.id, file.id));
       await supervisorCaller.files.reviewSecurity({ assetId: file.id, status: "available" });
     } finally {

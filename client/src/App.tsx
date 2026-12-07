@@ -16,6 +16,7 @@ function lazyNamed<T extends Record<string, React.ComponentType<any>>>(loader: (
 const platform = () => import("./pages/Platform");
 const enhancers = () => import("./pages/AssessmentEnhancers");
 const comparisonExperience = () => import("./pages/CompanyComparisonExperience");
+const adminPages = () => import("./pages/AdminPages");
 const CandidateDashboard = lazyNamed(platform, "CandidateDashboard");
 const CandidateProfile = lazyNamed(platform, "CandidateProfile");
 const CandidateStatus = lazyNamed(enhancers, "CandidateStatus");
@@ -25,10 +26,14 @@ const CompanyProfile = lazyNamed(platform, "CompanyProfile");
 const CompanyPublicPage = lazyNamed(platform, "CompanyPublicPage");
 const CompanyTestCreator = lazyNamed(platform, "CompanyTestCreator");
 const CompanyTests = lazyNamed(platform, "CompanyTests");
+const CompanyMembers = lazyNamed(adminPages, "CompanyMembers");
+const CompanyTestEditor = lazyNamed(adminPages, "CompanyTestEditor");
 const DiscoverCatalog = lazyNamed(platform, "DiscoverCatalog");
 const NotificationsPage = lazyNamed(platform, "NotificationsPage");
 const SecureFilesPage = lazyNamed(platform, "SecureFilesPage");
 const SupervisorAttempts = lazyNamed(platform, "SupervisorAttempts");
+const SupervisorAppeals = lazyNamed(adminPages, "SupervisorAppeals");
+const SupervisorFiles = lazyNamed(adminPages, "SupervisorFiles");
 const SupervisorDashboard = lazyNamed(platform, "SupervisorDashboard");
 const CompanyComparison = lazyNamed(comparisonExperience, "CompanyComparison");
 const ReviewAttempt = lazyNamed(enhancers, "ReviewAttempt");
@@ -78,12 +83,16 @@ function Router() {
       <Route path={"/company/attempts"}><RoleGate expected="company"><CompanyAttempts /></RoleGate></Route>
       <Route path={"/company/compare"}><RoleGate expected="company"><CompanyComparison /></RoleGate></Route>
       <Route path={"/company/tests"}><RoleGate expected="company"><CompanyTests /></RoleGate></Route>
+      <Route path={"/company/tests/:id/edit"}><RoleGate expected="company"><CompanyTestEditor /></RoleGate></Route>
+      <Route path={"/company/members"}><RoleGate expected="company"><CompanyMembers /></RoleGate></Route>
       <Route path={"/company/profile"}><RoleGate expected="company"><CompanyProfile /></RoleGate></Route>
       <Route path={"/company/notifications"}><RoleGate expected="company"><NotificationsPage /></RoleGate></Route>
       <Route path={"/company/files"}><RoleGate expected="company"><SecureFilesPage /></RoleGate></Route>
       <Route path={"/company/review/:id"}><RoleGate expected="company"><ReviewAttempt /></RoleGate></Route>
       <Route path={"/supervisor"}><RoleGate expected="supervisor"><SupervisorDashboard /></RoleGate></Route>
       <Route path={"/supervisor/attempts"}><RoleGate expected="supervisor"><SupervisorAttempts /></RoleGate></Route>
+      <Route path={"/supervisor/appeals"}><RoleGate expected="supervisor"><SupervisorAppeals /></RoleGate></Route>
+      <Route path={"/supervisor/files"}><RoleGate expected="supervisor"><SupervisorFiles /></RoleGate></Route>
       <Route path={"/attempt/:id"}><RoleGate expected="candidate"><TestRunner /></RoleGate></Route>
       <Route path={"/companies/:slug"} component={CompanyPublicPage} />
       <Route path={"/404"} component={NotFound} />

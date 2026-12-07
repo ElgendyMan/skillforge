@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 
 const assetsDir = resolve(process.cwd(), "dist/public/assets");
 const files = readdirSync(assetsDir);
-const requiredPrefixes = ["Platform-", "AssessmentEnhancers-", "react-core-", "data-client-"];
+const requiredPrefixes = ["Platform-", "AssessmentEnhancers-", "AdminPages-", "react-core-", "data-client-", "vendor-"];
 const missing = requiredPrefixes.filter(prefix => !files.some(file => file.startsWith(prefix) && file.endsWith(".js")));
 
 if (missing.length) {

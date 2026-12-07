@@ -1,7 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import { createServer } from "http";
-import net from "net";
+import net from "node:net";
 import { sql } from "drizzle-orm";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
@@ -47,6 +47,13 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 }
 
 async function startServer() {
+  if (process.env.NODE_ENV === "production") {
+    const missing = ["JWT_SECRET", "VITE_APP_ID"].filter(key => !process.env[key]);
+    if (missing.length) {
+      console.error(`Missing required production environment: ${missing.join(", ")}`);
+      process.exit(1);
+    }
+  }
   const app = express();
   const server = createServer(app);
   app.disable("x-powered-by");
@@ -57,10 +64,11 @@ async function startServer() {
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
     res.setHeader("Permissions-Policy", "camera=(self), microphone=(), geolocation=(), payment=()");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'");
     next();
   });
-  app.use(express.json({ limit: "12mb" }));
-  app.use(express.urlencoded({ limit: "12mb", extended: true }));
+  app.use(express.json({ limit: "16mb" }));
+  app.use(express.urlencoded({ limit: "16mb", extended: true }));
   app.get("/healthz", (_req, res) => res.status(200).json({ status: "ok" }));
   app.get("/readyz", async (_req, res) => {
     const production = process.env.NODE_ENV === "production";
